@@ -4,72 +4,56 @@ interface SnapParams {
   candidateStart: number;
   duration: number;
   tracks: Track[];
-  excludeClipId?: string;
-  excludeLinkedId?: string;
   playheadPosition: number;
   inPoint: number | null;
   outPoint: number | null;
   zoomLevel: number;
-}
-
-interface SnapResult {
-  snappedStart: number;
-  snapLineTime: number | null;
+  excludeClipIds?: string[];
 }
 
 export function calculateSnapPosition({
   candidateStart,
   duration,
   tracks,
-  excludeClipId,
-  excludeLinkedId,
   playheadPosition,
   inPoint,
   outPoint,
   zoomLevel,
-}: SnapParams): SnapResult {
-  const thresholdSecs = 10 / zoomLevel; // 10 pixels magnetic radius
+  excludeClipIds = [],
+}: SnapParams): { snappedStart: number; snapGuideTime: number | null } {
+  const thresholdSec = 10 / Math.max(1, zoomLevel);
+  const points: number[] = [0, playheadPosition];
+  if (inPoint !== null) points.push(inPoint);
+  if (outPoint !== null) points.push(outPoint);
 
-  // Collect all potential snap points
-  const snapTargets: number[] = [0, playheadPosition];
+  const excludeSet = new Set(excludeClipIds);
+  for (const track of tracks) {
+    for (const clip of track.items) {
+      if (excludeSet.has(clip.id)) continue;
+      points.push(clip.start);
+      points.push(clip.start + clip.duration);
+    }
+  }
 
-  if (inPoint !== null) snapTargets.push(inPoint);
-  if (outPoint !== null) snapTargets.push(outPoint);
-
-  tracks.forEach((track) => {
-    track.items.forEach((clip) => {
-      if (clip.id === excludeClipId || clip.id === excludeLinkedId) return;
-      const cStart = clip.start || 0;
-      const cEnd = cStart + (clip.duration || 0);
-      snapTargets.push(cStart);
-      snapTargets.push(cEnd);
-    });
-  });
-
+  let bestDist = thresholdSec;
+  let snappedStart = candidateStart;
+  let snapGuideTime: number | null = null;
   const candidateEnd = candidateStart + duration;
 
-  // 1. Check if start edge snaps to any target
-  for (const target of snapTargets) {
-    if (Math.abs(candidateStart - target) <= thresholdSecs) {
-      return {
-        snappedStart: target,
-        snapLineTime: target,
-      };
+  for (const pt of points) {
+    const distStart = Math.abs(candidateStart - pt);
+    if (distStart < bestDist) {
+      bestDist = distStart;
+      snappedStart = pt;
+      snapGuideTime = pt;
+    }
+    const distEnd = Math.abs(candidateEnd - pt);
+    if (distEnd < bestDist) {
+      bestDist = distEnd;
+      snappedStart = Math.max(0, pt - duration);
+      snapGuideTime = pt;
     }
   }
 
-  // 2. Check if end edge snaps to any target
-  for (const target of snapTargets) {
-    if (Math.abs(candidateEnd - target) <= thresholdSecs) {
-      return {
-        snappedStart: Math.max(0, target - duration),
-        snapLineTime: target,
-      };
-    }
-  }
-
-  return {
-    snappedStart: Math.max(0, candidateStart),
-    snapLineTime: null,
-  };
+  return { snappedStart, snapGuideTime };
 }

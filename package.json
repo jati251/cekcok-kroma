@@ -10,17 +10,18 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tanstack/react-query": "^5.102.8",
+    "@radix-ui/react-context-menu": "^2.4.2",
+    "@radix-ui/react-dropdown-menu": "^2.2.2",
+    "@radix-ui/react-tooltip": "^1.4.2",
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.7.2",
     "@tauri-apps/plugin-opener": "^2",
     "@tauri-apps/plugin-updater": "^2.10.1",
     "clsx": "^2.1.1",
-    "framer-motion": "^13.1.1",
     "lucide-react": "^1.38.0",
-    "mp4box": "^2.4.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
+    "react-resizable-panels": "^4.27.1",
     "tailwind-merge": "^3.6.0",
     "zustand": "^5.0.15"
   },

@@ -1,601 +1,683 @@
-import { useRef, useState, useCallback, useEffect } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { useEditorStore } from "../../../stores/useEditorStore";
-import { DragItem } from "../../../types/editor";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Eye,
+  EyeOff,
+  Link2,
+  Lock,
+  Magnet,
+  Maximize,
+  Plus,
+  Scissors,
+  Trash2,
+  Unlock,
+  Volume2,
+  VolumeX,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { getSequenceDuration, useEditorStore } from "../../../stores/useEditorStore";
 import { formatTimecode } from "../../../utils/timecode";
 import { calculateSnapPosition } from "../utils/snapHelper";
-import { TimeRuler } from "./TimeRuler";
-import { Playhead } from "./Playhead";
-import { TimelineHeader } from "./TimelineHeader";
-import { TrackHeader } from "./TrackHeader";
 import { TimelineClip } from "./TimelineClip";
+import { TimelineClip as ClipModel, Track } from "../../../types/editor";
+import { ZOOM_LIMITS } from "../../../constants/editor";
+import { ingestFiles } from "../../../engine/mediaLoader";
+import { KromaTooltip } from "../../../components/KromaTooltip";
 
-function PlayheadTimeDisplay() {
-  const playheadPosition = useEditorStore((state) => state.playheadPosition);
-  return (
-    <span className="text-[9px] text-accent font-mono tracking-wider">
-      {formatTimecode(playheadPosition).substring(3)}
-    </span>
-  );
-}
+const TRACK_HEADER_WIDTH = 122;
+const TRACK_HEIGHT = 48;
 
 export function Timeline() {
-  const draggedItem = useEditorStore((state) => state.draggedItem);
-  const setDraggedItem = useEditorStore((state) => state.setDraggedItem);
-  const activeTool = useEditorStore((state) => state.activeTool);
-  const zoomLevel = useEditorStore((state) => state.zoomLevel);
-  const setZoomLevel = useEditorStore((state) => state.setZoomLevel);
-  const selectedClipId = useEditorStore((state) => state.selectedClipId);
-  const setSelectedClipId = useEditorStore((state) => state.setSelectedClipId);
-  const tracks = useEditorStore((state) => state.tracks);
-  const fetchState = useEditorStore((state) => state.fetchState);
-  const toggleTrackLock = useEditorStore((state) => state.toggleTrackLock);
-  const toggleTrackMute = useEditorStore((state) => state.toggleTrackMute);
-  const linkedSelection = useEditorStore((state) => state.linkedSelection);
-  const isSnapping = useEditorStore((state) => state.isSnapping);
-  const inPoint = useEditorStore((state) => state.inPoint);
-  const outPoint = useEditorStore((state) => state.outPoint);
-  const setPlayheadPosition = useEditorStore((state) => state.setPlayheadPosition);
+  const tracks = useEditorStore((s) => s.tracks);
+  const project = useEditorStore((s) => s.project);
+  const zoomLevel = useEditorStore((s) => s.zoomLevel);
+  const setZoomLevel = useEditorStore((s) => s.setZoomLevel);
+  const playheadPosition = useEditorStore((s) => s.playheadPosition);
+  const setPlayheadPosition = useEditorStore((s) => s.setPlayheadPosition);
+  const selectedClipId = useEditorStore((s) => s.selectedClipId);
+  const setSelectedClipId = useEditorStore((s) => s.setSelectedClipId);
+  const activeTool = useEditorStore((s) => s.activeTool);
+  const isSnapping = useEditorStore((s) => s.isSnapping);
+  const toggleSnapping = useEditorStore((s) => s.toggleSnapping);
+  const linkedSelection = useEditorStore((s) => s.linkedSelection);
+  const toggleLinkedSelection = useEditorStore((s) => s.toggleLinkedSelection);
+  const inPoint = useEditorStore((s) => s.inPoint);
+  const outPoint = useEditorStore((s) => s.outPoint);
+  const dragPayload = useEditorStore((s) => s.dragPayload);
+  const setDragPayload = useEditorStore((s) => s.setDragPayload);
+  const setDragCursor = useEditorStore((s) => s.setDragCursor);
 
-  const timelineRef = useRef<HTMLDivElement>(null);
-  const [timelineWidth, setTimelineWidth] = useState(1000);
+  const dropAssetToTimeline = useEditorStore((s) => s.dropAssetToTimeline);
+  const moveClip = useEditorStore((s) => s.moveClip);
+  const trimClip = useEditorStore((s) => s.trimClip);
+  const splitClipAt = useEditorStore((s) => s.splitClipAt);
+  const splitAtPlayhead = useEditorStore((s) => s.splitAtPlayhead);
+  const rippleDeleteClip = useEditorStore((s) => s.rippleDeleteClip);
+  const addTrack = useEditorStore((s) => s.addTrack);
+  const removeTrack = useEditorStore((s) => s.removeTrack);
+  const toggleTrackLock = useEditorStore((s) => s.toggleTrackLock);
+  const toggleTrackMute = useEditorStore((s) => s.toggleTrackMute);
+  const toggleTrackSolo = useEditorStore((s) => s.toggleTrackSolo);
+  const toggleTrackHidden = useEditorStore((s) => s.toggleTrackHidden);
+  const addAssets = useEditorStore((s) => s.addAssets);
+  const updateAsset = useEditorStore((s) => s.updateAsset);
+  const showToast = useEditorStore((s) => s.showToast);
 
-  // Visual Guide Lines
-  const [razorHoverTime, setRazorHoverTime] = useState<number | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const [isScrubbing, setIsScrubbing] = useState(false);
   const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null);
+  const [razorHoverTime, setRazorHoverTime] = useState<number | null>(null);
+  const [hoverTrackId, setHoverTrackId] = useState<string | null>(null);
 
-  // 2D Dragging state for clips
-  const [draggingClip, setDraggingClip] = useState<{
-    trackId: string;
-    itemIdx: number;
-    clipId: string;
-    duration: number;
-    initialX: number;
-    initialY: number;
-    initialStart: number;
-    linkedClipId?: string;
+  const [dragState, setDragState] = useState<{
+    clip: ClipModel;
+    originTrackId: string;
+    startX: number;
+    deltaPx: number;
+    targetTrackId: string;
   } | null>(null);
 
-  const [dragOffset, setDragOffset] = useState<number>(0);
-  const [targetTrackId, setTargetTrackId] = useState<string | null>(null);
-
-  // Clip Edge Trimming State
-  const [trimmingClip, setTrimmingClip] = useState<{
-    trackId: string;
-    itemIdx: number;
+  const [trimState, setTrimState] = useState<{
+    clip: ClipModel;
     edge: "left" | "right";
-    initialX: number;
+    startX: number;
     initialStart: number;
     initialDuration: number;
     initialTrimIn: number;
-    linkedClipId?: string;
   } | null>(null);
 
+  const [panState, setPanState] = useState<{
+    startX: number;
+    startScrollLeft: number;
+  } | null>(null);
+
+  const seqDuration = getSequenceDuration(tracks);
+  const timelineDuration = Math.max(60, seqDuration + 25);
+  const contentWidthPx = Math.max(1200, Math.ceil(timelineDuration * zoomLevel));
+
+  const tickStep = useMemo(() => {
+    if (zoomLevel >= 160) return 1;
+    if (zoomLevel >= 70) return 2;
+    if (zoomLevel >= 35) return 5;
+    if (zoomLevel >= 18) return 10;
+    return 15;
+  }, [zoomLevel]);
+
+  const ticks = useMemo(() => {
+    const arr: number[] = [];
+    for (let t = 0; t <= timelineDuration; t += tickStep) arr.push(t);
+    return arr;
+  }, [timelineDuration, tickStep]);
+
+  const clientXToTime = (clientX: number): number => {
+    const el = scrollRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    const x = clientX - rect.left + el.scrollLeft - TRACK_HEADER_WIDTH;
+    return Math.max(0, x / zoomLevel);
+  };
+
   useEffect(() => {
-    if (timelineRef.current) {
-      setTimelineWidth(timelineRef.current.clientWidth - 64);
-    }
-    const handleResize = () => {
-      if (timelineRef.current) {
-        setTimelineWidth(timelineRef.current.clientWidth - 64);
-      }
+    if (!isScrubbing) return;
+    const onMove = (e: PointerEvent) => setPlayheadPosition(clientXToTime(e.clientX));
+    const onUp = () => setIsScrubbing(false);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
     };
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
-  }, []);
+  }, [isScrubbing, zoomLevel]);
 
-  // Drop media from MediaBin at mouse X timestamp
-  const handlePointerUpBinDrop = async (e: React.PointerEvent, trackId: string) => {
-    const targetTrack = tracks.find((t) => t.id === trackId);
-    if (targetTrack?.isLocked) return;
+  useEffect(() => {
+    if (!dragState) return;
+    const onMove = (e: PointerEvent) => {
+      const rawDeltaPx = e.clientX - dragState.startX;
+      const rawStart = Math.max(0, dragState.clip.start + rawDeltaPx / zoomLevel);
 
-    if (draggedItem && activeTool === "selection") {
-      let dropTime = 0;
-      if (timelineRef.current) {
-        const rect = timelineRef.current.getBoundingClientRect();
-        const scrollLeft = timelineRef.current.scrollLeft;
-        const x = e.clientX - rect.left + scrollLeft - 64;
-        dropTime = Math.max(0, x / zoomLevel);
-
-        // Snap drop time if snapping is active
-        if (isSnapping) {
-          const snap = calculateSnapPosition({
-            candidateStart: dropTime,
-            duration: draggedItem.duration || 5,
-            tracks,
-            playheadPosition: useEditorStore.getState().playheadPosition,
-            inPoint,
-            outPoint,
-            zoomLevel,
-          });
-          dropTime = snap.snappedStart;
-        }
-      }
-
-      const duration = draggedItem.duration || 5;
-      const baseId = `${draggedItem.id}-${Date.now()}`;
-      const videoClipId = `${baseId}-v`;
-      const audioClipId = `${baseId}-a`;
-
-      const videoClip: DragItem = {
-        ...draggedItem,
-        id: videoClipId,
-        linkedClipId: audioClipId,
-        start: dropTime,
-        duration,
-        trimIn: 0,
-        color: "#2d8ceb",
-      };
-
-      const audioClip: DragItem = {
-        ...draggedItem,
-        id: audioClipId,
-        linkedClipId: videoClipId,
-        name: `${draggedItem.name} [Audio]`,
-        start: dropTime,
-        duration,
-        trimIn: 0,
-        color: "#10b981",
-        waveform: draggedItem.waveform || [],
-      };
-
-      try {
-        await invoke("drop_clip_to_timeline", {
-          trackId,
-          videoClip,
-          audioClip: draggedItem.hasAudio !== false ? audioClip : null
-        });
-        
-        await fetchState();
-        setSelectedClipId(videoClipId);
-        setDraggedItem(null);
-        setSnapGuideTime(null);
-      } catch (err) {
-        console.error("Failed to drop clip:", err);
-      }
-    }
-  };
-
-  // Start 2D dragging a clip OR Cut at Mouse Position with Razor tool
-  const handleClipPointerDown = (
-    e: React.PointerEvent,
-    trackId: string,
-    itemIdx: number,
-    item: DragItem
-  ) => {
-    e.stopPropagation();
-    const track = tracks.find((t) => t.id === trackId);
-    if (track?.isLocked) return;
-
-    if (activeTool === "selection") {
-      setSelectedClipId(item.id);
-      (e.target as HTMLElement).setPointerCapture(e.pointerId);
-      setDragOffset(0);
-      setTargetTrackId(trackId);
-      setDraggingClip({
-        trackId,
-        itemIdx,
-        clipId: item.id,
-        duration: item.duration || 5,
-        initialX: e.clientX,
-        initialY: e.clientY,
-        initialStart: item.start || 0,
-        linkedClipId: linkedSelection ? item.linkedClipId : undefined,
-      });
-    } else if (activeTool === "razor") {
-      // CUT AT EXACT MOUSE CLICK POSITION
-      const currentPlayhead = useEditorStore.getState().playheadPosition;
-      let clickTime = currentPlayhead;
-      const rect = (e.target as HTMLElement).getBoundingClientRect();
-      const clickX = e.clientX - rect.left;
-      const start = item.start || 0;
-      const dur = item.duration || 5;
-      clickTime = start + clickX / zoomLevel;
-
-      if (clickTime <= start + 0.05 || clickTime >= start + dur - 0.05) {
-        return;
-      }
-
-      invoke("split_clip_cmd", {
-        clipId: item.id,
-        timestamp: clickTime,
-        linkedSelection,
-      })
-        .then(() => fetchState())
-        .catch((err) => console.error("Failed to split clip:", err));
-    }
-  };
-
-  // Start trimming clip edge
-  const handleTrimStart = (
-    e: React.PointerEvent,
-    trackId: string,
-    itemIdx: number,
-    item: DragItem,
-    edge: "left" | "right"
-  ) => {
-    e.stopPropagation();
-    const track = tracks.find((t) => t.id === trackId);
-    if (track?.isLocked) return;
-
-    (e.target as HTMLElement).setPointerCapture(e.pointerId);
-    setTrimmingClip({
-      trackId,
-      itemIdx,
-      edge,
-      initialX: e.clientX,
-      initialStart: item.start || 0,
-      initialDuration: item.duration || 5,
-      initialTrimIn: item.trimIn || 0,
-      linkedClipId: linkedSelection ? item.linkedClipId : undefined,
-    });
-  };
-
-  // Trimming movement (Local visual override)
-  const handleTrimMove = useCallback(
-    (_e: React.PointerEvent) => {
-      // Intentionally left empty. For a Rust-first engine,
-      // we only submit the trim on pointer up to avoid 60fps IPC serialization lag.
-      // A local preview override could be implemented here using a local React state.
-    },
-    []
-  );
-
-  const handleTrimEnd = useCallback(
-    async (e: React.PointerEvent) => {
-      if (trimmingClip) {
-        try {
-          (e.target as HTMLElement).releasePointerCapture(e.pointerId);
-        } catch {}
-
-        const deltaX = e.clientX - trimmingClip.initialX;
-        const deltaSecs = deltaX / zoomLevel;
-
-        try {
-          await invoke("trim_clip_cmd", {
-            clipId: tracks.find(t => t.id === trimmingClip.trackId)?.items[trimmingClip.itemIdx]?.id,
-            edge: trimmingClip.edge,
-            deltaSecs,
-            linkedSelection,
-          });
-          await fetchState();
-        } catch (err) {
-          console.error("Failed to trim clip:", err);
-        }
-
-        setTrimmingClip(null);
-        setSnapGuideTime(null);
-      }
-    },
-    [trimmingClip, zoomLevel, tracks, linkedSelection, fetchState]
-  );
-
-  // 2D Dragging Movement WITH PREMIERE PRO MAGNET SNAPPING!
-  const handleClipPointerMove = useCallback(
-    (e: React.PointerEvent) => {
-      if (trimmingClip) {
-        handleTrimMove(e);
-        return;
-      }
-      if (!draggingClip) return;
-
-      const deltaX = e.clientX - draggingClip.initialX;
-      const deltaY = e.clientY - draggingClip.initialY;
-
-      let effectiveDeltaX = deltaX;
-
-      // PREMIERE PRO MAGNET SNAPPING SYSTEM
+      let finalStart = rawStart;
+      let guide: number | null = null;
       if (isSnapping) {
-        const rawStart = Math.max(0, draggingClip.initialStart + deltaX / zoomLevel);
+        const exclude = [dragState.clip.id];
+        if (linkedSelection && dragState.clip.linkedClipId) {
+          exclude.push(dragState.clip.linkedClipId);
+        }
         const snap = calculateSnapPosition({
           candidateStart: rawStart,
-          duration: draggingClip.duration,
+          duration: dragState.clip.duration,
           tracks,
-          excludeClipId: draggingClip.clipId,
-          excludeLinkedId: draggingClip.linkedClipId,
           playheadPosition: useEditorStore.getState().playheadPosition,
           inPoint,
           outPoint,
           zoomLevel,
+          excludeClipIds: exclude,
         });
+        finalStart = snap.snappedStart;
+        guide = snap.snapGuideTime;
+      }
 
-        effectiveDeltaX = (snap.snappedStart - draggingClip.initialStart) * zoomLevel;
-        setSnapGuideTime(snap.snapLineTime);
+      setSnapGuideTime(guide);
+      const snappedDeltaPx = (finalStart - dragState.clip.start) * zoomLevel;
+
+      let targetTrackId = dragState.targetTrackId;
+      const elUnder = document.elementFromPoint(e.clientX, e.clientY);
+      const row = elUnder?.closest("[data-track-id]") as HTMLElement | null;
+      if (row) {
+        const tid = row.dataset.trackId!;
+        const t = tracks.find((tr) => tr.id === tid);
+        const originTrack = tracks.find((tr) => tr.id === dragState.originTrackId);
+        if (t && originTrack && t.type === originTrack.type && !t.isLocked) {
+          targetTrackId = tid;
+        }
+      }
+
+      setDragState((prev) =>
+        prev ? { ...prev, deltaPx: snappedDeltaPx, targetTrackId } : null
+      );
+    };
+
+    const onUp = () => {
+      const finalStart = Math.max(0, dragState.clip.start + dragState.deltaPx / zoomLevel);
+      moveClip(dragState.clip.id, dragState.targetTrackId, finalStart);
+      setDragState(null);
+      setSnapGuideTime(null);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [dragState, zoomLevel, isSnapping, linkedSelection, tracks, inPoint, outPoint, moveClip]);
+
+  useEffect(() => {
+    if (!trimState) return;
+    const onMove = (e: PointerEvent) => {
+      const deltaSec = (e.clientX - trimState.startX) / zoomLevel;
+      const { clip, edge, initialStart, initialDuration, initialTrimIn } = trimState;
+
+      if (edge === "right") {
+        const newDur = Math.max(0.15, initialDuration + deltaSec);
+        trimClip(clip.id, "right", initialStart, newDur, initialTrimIn);
       } else {
-        setSnapGuideTime(null);
+        const maxShift = initialDuration - 0.15;
+        const minShift = -initialTrimIn / clip.speed;
+        const clampedDelta = Math.max(minShift, Math.min(maxShift, deltaSec));
+        const newStart = Math.max(0, initialStart + clampedDelta);
+        const actualDelta = newStart - initialStart;
+        const newDur = Math.max(0.15, initialDuration - actualDelta);
+        const newTrimIn = Math.max(0, initialTrimIn + actualDelta * clip.speed);
+        trimClip(clip.id, "left", newStart, newDur, newTrimIn);
       }
+    };
+    const onUp = () => setTrimState(null);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [trimState, zoomLevel, trimClip]);
 
-      setDragOffset(effectiveDeltaX);
-
-      // Track height is 42px: cross-track switching
-      const currentTrackIndex = tracks.findIndex((t) => t.id === draggingClip.trackId);
-      const trackDelta = Math.round(deltaY / 42);
-      const newTrackIndex = currentTrackIndex + trackDelta;
-
-      const sourceTrack = tracks[currentTrackIndex];
-      
-      if (newTrackIndex < 0 && sourceTrack.type === "video") {
-        setTargetTrackId("NEW_VIDEO_TRACK");
-      } else if (newTrackIndex >= tracks.length && sourceTrack.type === "audio") {
-        setTargetTrackId("NEW_AUDIO_TRACK");
-      } else if (newTrackIndex >= 0 && newTrackIndex < tracks.length) {
-        const destTrack = tracks[newTrackIndex];
-        if (!destTrack.isLocked && sourceTrack.type === destTrack.type) {
-          setTargetTrackId(destTrack.id);
-        }
+  useEffect(() => {
+    if (!panState) return;
+    const onMove = (e: PointerEvent) => {
+      if (scrollRef.current) {
+        scrollRef.current.scrollLeft =
+          panState.startScrollLeft - (e.clientX - panState.startX);
       }
-    },
-    [draggingClip, trimmingClip, handleTrimMove, isSnapping, zoomLevel, tracks, inPoint, outPoint]
-  );
+    };
+    const onUp = () => setPanState(null);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [panState]);
 
-  // 2D Drag Drop Finalization
-  const handleClipPointerUp = useCallback(
-    async (e: React.PointerEvent) => {
-      if (trimmingClip) {
-        handleTrimEnd(e);
-        return;
-      }
-
-      if (draggingClip) {
-        try {
-          (e.target as HTMLElement).releasePointerCapture(e.pointerId);
-        } catch {}
-
-        const deltaSecs = dragOffset / zoomLevel;
-        const newStart = Math.max(0, draggingClip.initialStart + deltaSecs);
-        const finalDestTrackId = targetTrackId || draggingClip.trackId;
-
-        // Locate the moving item
-        const track = tracks.find(t => t.id === draggingClip.trackId);
-        const item = track?.items[draggingClip.itemIdx];
-
-        if (item) {
-          const movingItem = { ...item, start: newStart };
-          let audioClip: DragItem | undefined = undefined;
-
-          // If linked selection is on, find the linked clip and move it too
-          if (linkedSelection && item.linkedClipId) {
-            for (const t of tracks) {
-              if (t.isLocked) continue;
-              const linked = t.items.find(i => i.id === item.linkedClipId);
-              if (linked) {
-                audioClip = { ...linked, start: Math.max(0, (linked.start || 0) + deltaSecs) };
-                break;
-              }
-            }
-          }
-
-          try {
-            await invoke("drop_clip_to_timeline", {
-              trackId: finalDestTrackId,
-              videoClip: movingItem,
-              audioClip: audioClip || null
-            });
-            await fetchState();
-          } catch (err) {
-            console.error("Failed to move clip:", err);
-          }
-        }
-
-        setDraggingClip(null);
-        setDragOffset(0);
-        setTargetTrackId(null);
-        setSnapGuideTime(null);
-      }
-    },
-    [draggingClip, trimmingClip, handleTrimEnd, dragOffset, zoomLevel, targetTrackId, linkedSelection, tracks, fetchState]
-  );
-
-  // Ruler scrubbing handler
-  const handleRulerScrub = (e: React.PointerEvent) => {
-    if (!timelineRef.current) return;
-    const rect = timelineRef.current.getBoundingClientRect();
-    const scrollLeft = timelineRef.current.scrollLeft;
-    const x = e.clientX - rect.left + scrollLeft - 64;
-    setPlayheadPosition(Math.max(0, x / zoomLevel));
+  const handleTrackPointerUp = (e: React.PointerEvent, track: Track) => {
+    if (!dragPayload) return;
+    if (track.isLocked) {
+      showToast(`Track ${track.name} is locked`);
+      return;
+    }
+    let dropTime = clientXToTime(e.clientX);
+    if (isSnapping) {
+      const snap = calculateSnapPosition({
+        candidateStart: dropTime,
+        duration: dragPayload.asset.duration,
+        tracks,
+        playheadPosition,
+        inPoint,
+        outPoint,
+        zoomLevel,
+      });
+      dropTime = snap.snappedStart;
+    }
+    dropAssetToTimeline(dragPayload.asset, track.id, dropTime);
+    setDragPayload(null);
+    setDragCursor(null);
+    setHoverTrackId(null);
   };
 
-  // Track razor cutting position when mouse moves across timeline
-  const handleTimelinePointerMove = (e: React.PointerEvent) => {
-    if (activeTool === "razor" && timelineRef.current) {
-      const rect = timelineRef.current.getBoundingClientRect();
-      const scrollLeft = timelineRef.current.scrollLeft;
-      const mouseX = e.clientX - rect.left + scrollLeft - 64;
-      setRazorHoverTime(Math.max(0, mouseX / zoomLevel));
+  const handleNativeFileDropOnTrack = async (e: React.DragEvent, track: Track) => {
+    e.preventDefault();
+    setHoverTrackId(null);
+    if (track.isLocked || !e.dataTransfer.files?.length) return;
+    const dropTime = clientXToTime(e.clientX);
+    const loaded = await ingestFiles(e.dataTransfer.files, (id, patch) =>
+      updateAsset(id, patch)
+    );
+    if (loaded.length > 0) {
+      addAssets(loaded);
+      let cursor = dropTime;
+      for (const asset of loaded) {
+        dropAssetToTimeline(asset, track.id, cursor);
+        cursor += asset.duration;
+      }
+      showToast(`Dropped ${loaded.length} clip(s) to ${track.name}`);
     }
   };
 
-  const getTimelineCursorClass = () => {
-    switch (activeTool) {
-      case "razor":
-        return "cursor-crosshair";
-      case "hand":
-        return "cursor-grab active:cursor-grabbing";
-      default:
-        return "cursor-default";
-    }
+  const handleFitZoom = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const usableW = Math.max(300, el.clientWidth - TRACK_HEADER_WIDTH - 40);
+    setZoomLevel(usableW / Math.max(5, seqDuration));
+    el.scrollLeft = 0;
   };
 
   return (
-    <div className="flex-1 bg-[var(--panel-bg)] flex flex-col relative select-none border border-[var(--panel-border)] overflow-hidden">
-      <TimelineHeader
-        zoomLevel={zoomLevel}
-        onZoomChange={setZoomLevel}
-        inPoint={inPoint}
-        outPoint={outPoint}
-      />
+    <div className="flex-1 flex flex-col bg-[var(--panel-bg)] h-full overflow-hidden min-w-0">
+      {/* Docked Timeline Header Tab + Compact Action Strip */}
+      <div className="h-[26px] flex items-center justify-between bg-[var(--panel-header)] border-b border-[var(--panel-border)] shrink-0">
+        <div className="flex items-center h-full">
+          <div className="h-full px-3 flex items-center text-[11px] font-medium text-zinc-100 bg-[var(--panel-bg)] border-r border-[var(--panel-border)] border-t-2 border-t-[#3b82f6]">
+            Timeline: {project.name}
+          </div>
 
+          <div className="flex items-center gap-0.5 px-2">
+            <KromaTooltip label="Split at Playhead" shortcut="Ctrl+K">
+              <button
+                onClick={splitAtPlayhead}
+                className="flex items-center gap-1 px-1.5 h-[19px] rounded-[2px] text-[10px] text-zinc-300 hover:text-white hover:bg-[#2a2a32]"
+              >
+                <Scissors size={11} className="text-blue-400" />
+                <span>Split</span>
+              </button>
+            </KromaTooltip>
+
+            <KromaTooltip label="Ripple Delete" shortcut="Shift+Del">
+              <button
+                onClick={() => selectedClipId && rippleDeleteClip(selectedClipId)}
+                disabled={!selectedClipId}
+                className="flex items-center gap-1 px-1.5 h-[19px] rounded-[2px] text-[10px] text-zinc-300 hover:text-red-300 hover:bg-red-500/15 disabled:opacity-30 disabled:pointer-events-none"
+              >
+                <Trash2 size={11} />
+                <span className="hidden md:inline">Ripple</span>
+              </button>
+            </KromaTooltip>
+
+            <div className="h-3.5 w-[1px] bg-[#2c2c34] mx-1" />
+
+            <KromaTooltip label="Magnetic Snapping" shortcut="S">
+              <button
+                onClick={toggleSnapping}
+                className={`p-1 rounded-[2px] ${
+                  isSnapping
+                    ? "bg-[#2563eb]/25 text-blue-400"
+                    : "text-zinc-500 hover:text-zinc-200"
+                }`}
+              >
+                <Magnet size={12} />
+              </button>
+            </KromaTooltip>
+
+            <KromaTooltip label="Linked Selection" shortcut="L">
+              <button
+                onClick={toggleLinkedSelection}
+                className={`p-1 rounded-[2px] ${
+                  linkedSelection
+                    ? "bg-[#2563eb]/25 text-blue-400"
+                    : "text-zinc-500 hover:text-zinc-200"
+                }`}
+              >
+                <Link2 size={12} />
+              </button>
+            </KromaTooltip>
+
+            <div className="h-3.5 w-[1px] bg-[#2c2c34] mx-1" />
+
+            <KromaTooltip label="Add Video Track">
+              <button
+                onClick={() => addTrack("video")}
+                className="flex items-center gap-0.5 px-1.5 h-[19px] rounded-[2px] text-[10px] text-blue-400 hover:bg-[#2a2a32]"
+              >
+                <Plus size={10} />
+                <span>V</span>
+              </button>
+            </KromaTooltip>
+            <KromaTooltip label="Add Audio Track">
+              <button
+                onClick={() => addTrack("audio")}
+                className="flex items-center gap-0.5 px-1.5 h-[19px] rounded-[2px] text-[10px] text-emerald-400 hover:bg-[#2a2a32]"
+              >
+                <Plus size={10} />
+                <span>A</span>
+              </button>
+            </KromaTooltip>
+          </div>
+        </div>
+
+        {/* Right: Zoom Strip */}
+        <div className="flex items-center gap-1 px-2">
+          <KromaTooltip label="Fit Sequence to View">
+            <button
+              onClick={handleFitZoom}
+              className="p-1 rounded-[2px] text-zinc-400 hover:text-white hover:bg-[#2a2a32]"
+            >
+              <Maximize size={11} />
+            </button>
+          </KromaTooltip>
+          <button
+            onClick={() => setZoomLevel(zoomLevel / 1.25)}
+            className="p-1 rounded-[2px] text-zinc-400 hover:text-white hover:bg-[#2a2a32]"
+          >
+            <ZoomOut size={11} />
+          </button>
+          <input
+            type="range"
+            min={ZOOM_LIMITS.MIN}
+            max={ZOOM_LIMITS.MAX}
+            value={zoomLevel}
+            onChange={(e) => setZoomLevel(parseFloat(e.target.value))}
+            className="kroma-slider w-20"
+          />
+          <button
+            onClick={() => setZoomLevel(zoomLevel * 1.25)}
+            className="p-1 rounded-[2px] text-zinc-400 hover:text-white hover:bg-[#2a2a32]"
+          >
+            <ZoomIn size={11} />
+          </button>
+        </div>
+      </div>
+
+      {/* Scrollable Multi-Track Grid */}
       <div
-        className={`flex-1 relative overflow-x-auto overflow-y-hidden flex flex-col ${getTimelineCursorClass()}`}
-        ref={timelineRef}
-        onPointerMove={handleTimelinePointerMove}
-        onPointerLeave={() => {
-          setRazorHoverTime(null);
-          setSnapGuideTime(null);
+        ref={scrollRef}
+        onWheel={(e) => {
+          if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            setZoomLevel(zoomLevel * (e.deltaY < 0 ? 1.15 : 0.87));
+          }
         }}
+        onPointerDown={(e) => {
+          if (activeTool === "hand" && scrollRef.current) {
+            setPanState({
+              startX: e.clientX,
+              startScrollLeft: scrollRef.current.scrollLeft,
+            });
+          }
+        }}
+        className={`flex-1 overflow-auto relative bg-[#121215] ${
+          activeTool === "hand" ? "cursor-grab active:cursor-grabbing" : ""
+        }`}
       >
         <div
-          className="min-w-max relative flex-1 flex flex-col"
-          style={{ width: Math.max(timelineWidth + 64, 3000) }}
+          style={{ width: `${TRACK_HEADER_WIDTH + contentWidthPx}px` }}
+          className="relative min-h-full"
         >
-          {/* Time Ruler Bar */}
-          <div
-            className="h-6 border-b border-[var(--panel-border)] bg-[var(--panel-bg)] flex relative cursor-ew-resize sticky top-0 z-40"
-            onPointerDown={(e) => {
-              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-              handleRulerScrub(e);
-            }}
-            onPointerMove={(e) => e.buttons === 1 && handleRulerScrub(e)}
-            onPointerUp={(e) => {
-              try {
-                (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-              } catch {}
-            }}
-          >
-            <div className="w-16 h-full border-r border-[var(--panel-border)] bg-[var(--panel-bg)] sticky left-0 z-50 flex items-center justify-center pointer-events-none">
-              <PlayheadTimeDisplay />
+          {/* Sticky Time Ruler */}
+          <div className="sticky top-0 z-30 flex h-6 bg-[#1a1a1f] border-b border-[#27272e]">
+            <div
+              style={{ width: `${TRACK_HEADER_WIDTH}px` }}
+              className="sticky left-0 z-40 shrink-0 bg-[#1a1a1f] border-r border-[#27272e] flex items-center justify-center font-mono text-[10px] text-[#60a5fa] font-semibold"
+            >
+              {formatTimecode(playheadPosition, project.fps)}
             </div>
 
-            <div className="flex-1 relative overflow-hidden pointer-events-none">
-              <TimeRuler zoomLevel={zoomLevel} width={Math.max(timelineWidth, 3000)} />
-
-              {/* Shaded In/Out Range Highlight on Ruler */}
-              {inPoint !== null && outPoint !== null && (
+            <div
+              className="flex-1 relative cursor-pointer"
+              onPointerDown={(e) => {
+                if (activeTool === "hand") return;
+                setPlayheadPosition(clientXToTime(e.clientX));
+                setIsScrubbing(true);
+              }}
+            >
+              {inPoint !== null && outPoint !== null && outPoint > inPoint && (
                 <div
-                  className="absolute top-0 bottom-0 bg-accent/25 border-x-2 border-accent pointer-events-none flex justify-between"
+                  className="absolute top-0 bottom-0 bg-[#2563eb]/20 border-x border-[#3b82f6]/70 pointer-events-none"
                   style={{
-                    left: inPoint * zoomLevel,
-                    width: Math.max(2, (outPoint - inPoint) * zoomLevel),
+                    left: `${inPoint * zoomLevel}px`,
+                    width: `${(outPoint - inPoint) * zoomLevel}px`,
                   }}
-                >
-                  <span className="text-[8px] font-bold text-accent pl-0.5">&#123;</span>
-                  <span className="text-[8px] font-bold text-accent pr-0.5">&#125;</span>
-                </div>
+                />
               )}
+
+              {ticks.map((t) => (
+                <div
+                  key={t}
+                  style={{ left: `${t * zoomLevel}px` }}
+                  className="absolute top-0 bottom-0 flex flex-col justify-between pointer-events-none"
+                >
+                  <span className="text-[9px] font-mono text-zinc-500 pl-1 pt-[2px] leading-none">
+                    {formatTimecode(t, project.fps).slice(3, 8)}
+                  </span>
+                  <div className="h-1.5 w-[1px] bg-[#34343f]" />
+                </div>
+              ))}
             </div>
           </div>
 
-          {/* Unified Playhead */}
-          <Playhead zoomLevel={zoomLevel} timelineRef={timelineRef} />
-
-          {/* Magnet Snap Indicator Guide Line (Cyan Glow) */}
-          {snapGuideTime !== null && (
-            <div
-              className="absolute top-6 bottom-0 w-[1.5px] bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,1)] z-40 pointer-events-none flex flex-col items-center animate-pulse"
-              style={{ left: snapGuideTime * zoomLevel + 64 }}
-            >
-              <div className="w-2 h-2 bg-cyan-400 rotate-45 -mt-1 shadow" />
-            </div>
-          )}
-
-          {/* Laser Razor Cut Line (Red Glow) */}
-          {activeTool === "razor" && razorHoverTime !== null && (
-            <div
-              className="absolute top-6 bottom-0 w-[1.5px] bg-red-500 shadow-[0_0_8px_rgba(239,68,68,1)] z-40 pointer-events-none flex flex-col items-center"
-              style={{ left: razorHoverTime * zoomLevel + 64 }}
-            >
-              <div className="w-2 h-2 bg-red-500 rotate-45 -mt-1 shadow" />
-              <div className="text-[8px] font-mono bg-red-950 text-red-200 px-1 py-0.5 rounded border border-red-500/50 mt-1 shadow-md whitespace-nowrap">
-                {formatTimecode(razorHoverTime).substring(3)}
-              </div>
-            </div>
-          )}
-
-          {/* Tracks Area */}
-          <div
-            className="flex-1 relative pb-16"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setSelectedClipId(null);
-            }}
-          >
-            {/* NEW VIDEO TRACK DROP ZONE (Top) */}
-            {(targetTrackId === "NEW_VIDEO_TRACK" || draggedItem) && (
-              <div
-                onPointerUp={(e) => handlePointerUpBinDrop(e, "NEW_VIDEO_TRACK")}
-                className={`h-[42px] flex items-center justify-center border-b border-dashed border-accent/40 ${
-                  targetTrackId === "NEW_VIDEO_TRACK" ? "bg-accent/20" : "bg-transparent"
-                } transition-colors`}
-              >
-                <span className="text-xs text-accent/60 font-medium">
-                  + Drop to Create New Video Track
-                </span>
-              </div>
-            )}
+          {/* Tracks */}
+          <div className="relative">
             {tracks.map((track) => {
-              const isDropTarget = targetTrackId === track.id && draggingClip?.trackId !== track.id;
+              const isVideo = track.type === "video";
+              const isHovered = hoverTrackId === track.id;
 
               return (
                 <div
                   key={track.id}
-                  onPointerUp={(e) => handlePointerUpBinDrop(e, track.id)}
-                  className={`h-[42px] flex items-center relative transition-colors ${
-                    track.isLocked
-                      ? "bg-[repeating-linear-gradient(45deg,#1c1c1c,#1c1c1c_10px,#242424_10px,#242424_20px)] opacity-85"
-                      : isDropTarget
-                      ? "bg-accent/20 ring-1 ring-accent"
-                      : draggedItem
-                      ? "bg-[#252525] ring-1 ring-accent/40"
-                      : "bg-[var(--background)]"
-                  } border-b border-[var(--panel-border)]`}
+                  data-track-id={track.id}
+                  style={{ height: `${TRACK_HEIGHT}px` }}
+                  className="flex border-b border-[#202026] relative"
                 >
-                  <TrackHeader
-                    name={track.name}
-                    isLocked={track.isLocked}
-                    isMuted={track.isMuted}
-                    onToggleLock={() => toggleTrackLock(track.id)}
-                    onToggleMute={() => toggleTrackMute(track.id)}
-                  />
+                  {/* Sticky Track Header */}
+                  <div
+                    style={{ width: `${TRACK_HEADER_WIDTH}px` }}
+                    className="sticky left-0 z-20 shrink-0 bg-[#1a1a1e] border-r border-[#27272e] px-1.5 flex items-center justify-between gap-1"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`w-[3px] h-5 rounded-[1px] shrink-0 ${
+                          isVideo ? "bg-blue-500" : "bg-emerald-500"
+                        }`}
+                      />
+                      <span className="text-[10px] font-semibold text-zinc-200 truncate">
+                        {track.name}
+                      </span>
+                    </div>
 
-                  <div className="flex-1 h-full relative">
-                    {track.items.map((item, idx) => {
-                      const isThisDragged =
-                        draggingClip?.trackId === track.id && draggingClip?.itemIdx === idx;
-                      const isLinkedToDragged =
-                        linkedSelection &&
-                        draggingClip?.linkedClipId === item.id &&
-                        !track.isLocked;
+                    <div className="flex items-center gap-0.5">
+                      <button
+                        onClick={() => toggleTrackLock(track.id)}
+                        title={track.isLocked ? "Unlock Track" : "Lock Track"}
+                        className={`p-0.5 rounded-[2px] ${
+                          track.isLocked
+                            ? "text-amber-400 bg-amber-500/15"
+                            : "text-zinc-500 hover:text-zinc-200"
+                        }`}
+                      >
+                        {track.isLocked ? <Lock size={10} /> : <Unlock size={10} />}
+                      </button>
+
+                      {isVideo ? (
+                        <button
+                          onClick={() => toggleTrackHidden(track.id)}
+                          title={track.isHidden ? "Show Track" : "Hide Track"}
+                          className={`p-0.5 rounded-[2px] ${
+                            track.isHidden
+                              ? "text-red-400 bg-red-500/15"
+                              : "text-zinc-500 hover:text-zinc-200"
+                          }`}
+                        >
+                          {track.isHidden ? <EyeOff size={10} /> : <Eye size={10} />}
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            onClick={() => toggleTrackMute(track.id)}
+                            title={track.isMuted ? "Unmute Track" : "Mute Track"}
+                            className={`p-0.5 rounded-[2px] ${
+                              track.isMuted
+                                ? "text-red-400 bg-red-500/15"
+                                : "text-zinc-500 hover:text-zinc-200"
+                            }`}
+                          >
+                            {track.isMuted ? <VolumeX size={10} /> : <Volume2 size={10} />}
+                          </button>
+                          <button
+                            onClick={() => toggleTrackSolo(track.id)}
+                            title="Solo Track"
+                            className={`w-3.5 h-3.5 rounded-[2px] text-[8px] font-bold flex items-center justify-center ${
+                              track.isSolo
+                                ? "bg-amber-500 text-black"
+                                : "text-zinc-500 hover:text-zinc-200"
+                            }`}
+                          >
+                            S
+                          </button>
+                        </>
+                      )}
+
+                      <button
+                        onClick={() => removeTrack(track.id)}
+                        title="Remove Track"
+                        className="p-0.5 rounded-[2px] text-zinc-600 hover:text-red-400"
+                      >
+                        <X size={9} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Track Lane */}
+                  <div
+                    onPointerEnter={() => dragPayload && setHoverTrackId(track.id)}
+                    onPointerLeave={() => {
+                      setHoverTrackId(null);
+                      setRazorHoverTime(null);
+                    }}
+                    onPointerMove={(e) => {
+                      if (activeTool === "razor") {
+                        setRazorHoverTime(clientXToTime(e.clientX));
+                      } else if (razorHoverTime !== null) {
+                        setRazorHoverTime(null);
+                      }
+                    }}
+                    onPointerUp={(e) => handleTrackPointerUp(e, track)}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setHoverTrackId(track.id);
+                    }}
+                    onDragLeave={() => setHoverTrackId(null)}
+                    onDrop={(e) => handleNativeFileDropOnTrack(e, track)}
+                    onClick={(e) => {
+                      if (e.target === e.currentTarget && activeTool === "selection") {
+                        setSelectedClipId(null);
+                      }
+                    }}
+                    className={`flex-1 relative ${
+                      track.isLocked
+                        ? "bg-[#101013] opacity-60"
+                        : isHovered
+                        ? "bg-[#2563eb]/10"
+                        : isVideo
+                        ? "bg-[#141418]"
+                        : "bg-[#111516]"
+                    }`}
+                  >
+                    {track.items.map((clip) => {
+                      const isDraggingThis = dragState?.clip.id === clip.id;
+                      const isLinkedDragging =
+                        linkedSelection && dragState?.clip.linkedClipId === clip.id;
+                      const deltaPx =
+                        isDraggingThis || isLinkedDragging ? dragState!.deltaPx : 0;
 
                       return (
                         <TimelineClip
-                          key={`${item.id}-${idx}`}
-                          item={item}
-                          trackId={track.id}
-                          itemIndex={idx}
+                          key={clip.id}
+                          clip={clip}
                           zoomLevel={zoomLevel}
-                          isSelected={selectedClipId === item.id}
+                          isSelected={selectedClipId === clip.id}
+                          isDragging={isDraggingThis || isLinkedDragging}
+                          dragDeltaPx={deltaPx}
                           activeTool={activeTool}
-                          isTrackLocked={track.isLocked}
-                          isBeingDragged={isThisDragged || isLinkedToDragged}
-                          dragOffset={dragOffset}
-                          onPointerDown={(e) => handleClipPointerDown(e, track.id, idx, item)}
-                          onPointerMove={handleClipPointerMove}
-                          onPointerUp={handleClipPointerUp}
-                          onTrimStart={(e, edge) => handleTrimStart(e, track.id, idx, item, edge)}
+                          onPointerDown={(e) => {
+                            if (activeTool === "hand") return;
+                            e.stopPropagation();
+
+                            if (activeTool === "razor") {
+                              splitClipAt(clip.id, clientXToTime(e.clientX));
+                              return;
+                            }
+
+                            setSelectedClipId(clip.id);
+                            if (track.isLocked) return;
+
+                            setDragState({
+                              clip,
+                              originTrackId: track.id,
+                              startX: e.clientX,
+                              deltaPx: 0,
+                              targetTrackId: track.id,
+                            });
+                          }}
+                          onTrimStart={(e, edge) => {
+                            if (track.isLocked) return;
+                            setSelectedClipId(clip.id);
+                            setTrimState({
+                              clip,
+                              edge,
+                              startX: e.clientX,
+                              initialStart: clip.start,
+                              initialDuration: clip.duration,
+                              initialTrimIn: clip.trimIn,
+                            });
+                          }}
                         />
                       );
                     })}
-
-                    {draggedItem && !track.isLocked && (
-                      <div className="absolute inset-y-[4px] right-2 left-2 border border-dashed border-accent/60 pointer-events-none bg-accent/5 rounded" />
-                    )}
                   </div>
                 </div>
               );
             })}
 
-            {/* NEW AUDIO TRACK DROP ZONE (Bottom) */}
-            {(targetTrackId === "NEW_AUDIO_TRACK" || draggedItem) && (
+            {snapGuideTime !== null && (
               <div
-                onPointerUp={(e) => handlePointerUpBinDrop(e, "NEW_AUDIO_TRACK")}
-                className={`h-[42px] flex items-center justify-center border-t border-dashed border-emerald-500/40 ${
-                  targetTrackId === "NEW_AUDIO_TRACK" ? "bg-emerald-500/20" : "bg-transparent"
-                } transition-colors`}
-              >
-                <span className="text-xs text-emerald-500/60 font-medium">
-                  + Drop to Create New Audio Track
-                </span>
-              </div>
+                style={{ left: `${TRACK_HEADER_WIDTH + snapGuideTime * zoomLevel}px` }}
+                className="absolute top-0 bottom-0 w-[1px] bg-amber-400/90 pointer-events-none z-30"
+              />
             )}
+
+            {activeTool === "razor" && razorHoverTime !== null && (
+              <div
+                style={{ left: `${TRACK_HEADER_WIDTH + razorHoverTime * zoomLevel}px` }}
+                className="absolute top-0 bottom-0 w-[1px] bg-red-500/80 pointer-events-none z-30"
+              />
+            )}
+          </div>
+
+          {/* Precision Playhead Needle */}
+          <div
+            style={{ left: `${TRACK_HEADER_WIDTH + playheadPosition * zoomLevel}px` }}
+            className="absolute top-0 bottom-0 pointer-events-none z-40"
+          >
+            <div className="-translate-x-1/2 w-2.5 h-3 bg-[#3b82f6] [clip-path:polygon(0_0,100%_0,100%_65%,50%_100%,0_65%)]" />
+            <div className="-translate-x-1/2 w-[1px] h-full bg-[#3b82f6]" />
           </div>
         </div>
       </div>

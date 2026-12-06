@@ -1,24 +1,29 @@
+import { Film, Image, Music } from "lucide-react";
 import { useEditorStore } from "../stores/useEditorStore";
 
 export function DragGhost() {
-  const draggedItem = useEditorStore(state => state.draggedItem);
-  const dragCursor = useEditorStore(state => state.dragCursor);
+  const dragPayload = useEditorStore((s) => s.dragPayload);
+  const dragCursor = useEditorStore((s) => s.dragCursor);
 
-  if (!draggedItem || !dragCursor) return null;
+  if (!dragPayload || !dragCursor) return null;
+
+  const { asset } = dragPayload;
+  const Icon =
+    asset.kind === "audio" ? Music : asset.kind === "image" ? Image : Film;
 
   return (
-    <div 
-      className="fixed pointer-events-none z-[99999] bg-[#232323] border-2 border-accent rounded px-2.5 py-1.5 shadow-[0_8px_30px_rgb(0,0,0,0.8)] flex items-center gap-2 text-white transform -translate-x-1/2 -translate-y-1/2"
+    <div
+      className="fixed pointer-events-none z-50 flex items-center gap-2 px-2.5 py-1.5 rounded bg-blue-600/95 border border-blue-300/60 text-white shadow-xl text-[11px] font-medium backdrop-blur-sm"
       style={{
-        left: dragCursor.x,
-        top: dragCursor.y,
+        left: dragCursor.x + 12,
+        top: dragCursor.y + 12,
       }}
     >
-      <div className="w-2.5 h-2.5 rounded-full bg-accent animate-ping" />
-      <div className="flex flex-col">
-        <span className="text-[11px] font-bold max-w-[150px] truncate">{draggedItem.name}</span>
-        <span className="text-[9px] text-[#888] font-mono">{(draggedItem.duration || 5).toFixed(1)}s • Drop on timeline track</span>
-      </div>
+      <Icon size={13} />
+      <span className="max-w-[160px] truncate">{asset.name}</span>
+      <span className="text-[10px] font-mono opacity-80">
+        {asset.duration.toFixed(1)}s
+      </span>
     </div>
   );
 }

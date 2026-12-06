@@ -4,61 +4,96 @@
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-panel-bg: var(--panel-bg);
+  --color-panel-header: var(--panel-header);
   --color-panel-border: var(--panel-border);
-  --color-primary: var(--primary);
-  --color-primary-foreground: var(--primary-foreground);
-  --color-secondary: var(--secondary);
-  --color-secondary-foreground: var(--secondary-foreground);
   --color-accent: var(--accent);
-  --color-accent-foreground: var(--accent-foreground);
-  --color-border: var(--border);
 }
 
 @layer base {
   :root {
-    --background: #181818;      /* Very dark background for app */
-    --foreground: #d1d5db;      /* Default text */
-    
-    --panel-bg: #232323;        /* Panel background (Premiere style) */
-    --panel-border: #111111;    /* Deep border */
-    
-    --primary: #383838;         /* Primary buttons / headers */
-    --primary-foreground: #ffffff;
-    
-    --secondary: #2d2d2d;       /* Secondary areas */
-    --secondary-foreground: #a1a1aa;
-    
-    --accent: #2d8ceb;          /* Premiere Pro blue highlight */
-    --accent-foreground: #ffffff;
-
-    --border: #141414;
-    --ring: #2d8ceb;
-    
-    --radius: 0px; /* Sharp corners for pro software look */
+    --background: #0f0f11;       /* Deep chrome & panel gutter */
+    --foreground: #d4d4d8;       /* Crisp neutral text */
+    --panel-bg: #18181b;         /* Primary docked panel surface */
+    --panel-header: #1f1f23;     /* Docked panel tab bar / menu bar */
+    --panel-border: #27272c;     /* 1px hairline border */
+    --accent: #3b82f6;           /* Precision NLE blue */
   }
 
-  body {
+  * {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
     background-color: var(--background);
     color: var(--foreground);
-    -webkit-font-smoothing: antialiased;
     font-size: 11px;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.35;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
     user-select: none;
   }
-  
-  /* Custom Scrollbar for Pro UI */
+
+  /* Native-style slim desktop scrollbars */
   ::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+    width: 8px;
+    height: 8px;
   }
   ::-webkit-scrollbar-track {
-    background: var(--panel-bg); 
+    background: #141417;
   }
   ::-webkit-scrollbar-thumb {
-    background: #444; 
-    border: 2px solid var(--panel-bg);
+    background: #2f2f36;
+    border: 2px solid #141417;
+    border-radius: 4px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #555; 
+    background: #44444e;
   }
+  ::-webkit-scrollbar-corner {
+    background: #141417;
+  }
+}
+
+/* Precision flat desktop slider (for zoom & master volume) */
+input[type="range"].kroma-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+input[type="range"].kroma-slider::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 1px;
+  background: #2c2c33;
+}
+input[type="range"].kroma-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 1px;
+  background: #d4d4d8;
+  border: 1px solid #111;
+  margin-top: -3px;
+}
+input[type="range"].kroma-slider::-webkit-slider-thumb:hover {
+  background: #ffffff;
+  border-color: #3b82f6;
+}
+
+/* react-resizable-panels separator hover/active highlight */
+[data-separator] {
+  background-color: #0f0f11;
+  transition: background-color 120ms ease;
+}
+[data-separator]:hover,
+[data-separator][data-resize-handle-active] {
+  background-color: #3b82f6;
 }

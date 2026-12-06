@@ -1,121 +1,151 @@
 import { useEffect } from "react";
-import { useEditorStore } from "../stores/useEditorStore";
-import { listen } from "@tauri-apps/api/event";
-import { importMediaFiles } from "../features/media-bin";
+import { getSequenceDuration, useEditorStore } from "../stores/useEditorStore";
+import { sharedAudioEngine } from "../engine/audioEngine";
 
-/**
- * Global Keyboard Shortcut & Native OS Menu Action Hook
- */
 export function useKeyboardShortcuts() {
-  const setActiveTool = useEditorStore((state) => state.setActiveTool);
-  const deleteSelectedClip = useEditorStore((state) => state.deleteSelectedClip);
-  const stepFrame = useEditorStore((state) => state.stepFrame);
-  const setIsPlaying = useEditorStore((state) => state.setIsPlaying);
-  const setZoomLevel = useEditorStore((state) => state.setZoomLevel);
-  const setInPoint = useEditorStore((state) => state.setInPoint);
-  const setOutPoint = useEditorStore((state) => state.setOutPoint);
-  const addMediaItems = useEditorStore((state) => state.addMediaItems);
-
-  // Native OS Application Menu Event Listener (macOS titlebar / Windows menu bar)
   useEffect(() => {
-    const unlistenPromise = listen<string>("native-menu-action", async (event) => {
-      const action = event.payload;
-      const playhead = useEditorStore.getState().playheadPosition;
-
-      switch (action) {
-        case "import_media": {
-          const mediaList = await importMediaFiles();
-          if (mediaList.length > 0) addMediaItems(mediaList);
-          break;
-        }
-        case "delete_clip":
-          deleteSelectedClip();
-          break;
-        case "play_pause":
-          setIsPlaying(!useEditorStore.getState().isPlaying);
-          break;
-        case "razor_cut":
-          setActiveTool("razor");
-          break;
-        case "mark_in":
-          setInPoint(playhead);
-          break;
-        case "mark_out":
-          setOutPoint(playhead);
-          break;
-        case "about_app":
-          alert("Cekcok Kroma v1.3.0\nProfessional Rust-first NLE Video Editor\nEngine: Tauri v2 + FFmpeg");
-          break;
-        default:
-          break;
-      }
-    });
-
-    return () => {
-      unlistenPromise.then((unlisten) => unlisten());
-    };
-  }, [deleteSelectedClip, setIsPlaying, setActiveTool, setInPoint, setOutPoint, addMediaItems]);
-
-  // Global Keyboard Shortcuts
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      // Do not trigger shortcuts when typing inside form inputs
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
         return;
       }
 
-      switch (e.key.toLowerCase()) {
-        case "v":
-          setActiveTool("selection");
-          break;
+      const st = useEditorStore.getState();
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
 
-        case "c":
-          setActiveTool("razor");
-          break;
+      // Undo / Redo
+      if (mod && key === "z") {
+        e.preventDefault();
+        if (e.shiftKey) st.redo();
+        else st.undo();
+        return;
+      }
+      if (mod && key === "y") {
+        e.preventDefault();
+        st.redo();
+        return;
+      }
 
-        case "h":
-          setActiveTool("hand");
-          break;
+      // Split at Playhead (Ctrl+K)
+      if (mod && key === "k") {
+        e.preventDefault();
+        st.splitAtPlayhead();
+        return;
+      }
 
-        case "s":
-          useEditorStore.getState().toggleSnapping();
-          break;
+      // Duplicate Clip (Ctrl+D)
+      if (mod && key === "d") {
+        e.preventDefault();
+        if (st.selectedClipId) st.duplicateClip(st.selectedClipId);
+        return;
+      }
 
-        case " ":
+      // Play / Pause
+      if (e.code === "Space") {
+        e.preventDefault();
+        sharedAudioEngine.resume();
+        st.setIsPlaying(!st.isPlaying);
+        return;
+      }
+
+      // Tools
+      if (!mod && key === "v") {
+        st.setActiveTool("selection");
+        return;
+      }
+      if (!mod && key === "c") {
+        st.setActiveTool("razor");
+        return;
+      }
+      if (!mod && key === "h") {
+        st.setActiveTool("hand");
+        return;
+      }
+      if (!mod && key === "t") {
+        e.preventDefault();
+        st.addTextClip();
+        st.showToast("Added Title overlay at playhead");
+        return;
+      }
+      if (!mod && key === "s") {
+        st.toggleSnapping();
+        st.showToast(`Snapping ${!st.isSnapping ? "ON" : "OFF"}`);
+        return;
+      }
+      if (!mod && key === "l") {
+        st.toggleLinkedSelection();
+        st.showToast(`Linked Selection ${!st.linkedSelection ? "ON" : "OFF"}`);
+        return;
+      }
+
+      // Mark In / Out
+      if (!mod && key === "i") {
+        st.setInPoint(st.playheadPosition);
+        return;
+      }
+      if (!mod && key === "o") {
+        st.setOutPoint(st.playheadPosition);
+        return;
+      }
+
+      // Delete / Ripple Delete
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (st.selectedClipId) {
           e.preventDefault();
-          setIsPlaying(!useEditorStore.getState().isPlaying);
-          break;
+          if (e.shiftKey) st.rippleDeleteClip(st.selectedClipId);
+          else st.deleteClip(st.selectedClipId);
+        }
+        return;
+      }
 
-        case "arrowleft":
-          e.preventDefault();
-          stepFrame(-1);
-          break;
+      // Frame Stepping
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        st.stepFrame(e.shiftKey ? -10 : -1);
+        return;
+      }
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        st.stepFrame(e.shiftKey ? 10 : 1);
+        return;
+      }
+      if (e.key === "Home") {
+        e.preventDefault();
+        st.setPlayheadPosition(0);
+        return;
+      }
+      if (e.key === "End") {
+        e.preventDefault();
+        st.setPlayheadPosition(getSequenceDuration(st.tracks));
+        return;
+      }
 
-        case "arrowright":
-          e.preventDefault();
-          stepFrame(1);
-          break;
+      // Zoom
+      if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        st.setZoomLevel(st.zoomLevel * 1.25);
+        return;
+      }
+      if (e.key === "-") {
+        e.preventDefault();
+        st.setZoomLevel(st.zoomLevel / 1.25);
+        return;
+      }
 
-        case "backspace":
-        case "delete":
-          deleteSelectedClip();
-          break;
-
-        case "=":
-        case "+":
-          setZoomLevel(useEditorStore.getState().zoomLevel + 10);
-          break;
-
-        case "-":
-          setZoomLevel(useEditorStore.getState().zoomLevel - 10);
-          break;
-
-        default:
-          break;
+      // Shortcuts modal
+      if (e.key === "?") {
+        st.setShortcutsOpen(!st.isShortcutsOpen);
       }
     };
 
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [setActiveTool, deleteSelectedClip, stepFrame, setIsPlaying, setZoomLevel]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 }
