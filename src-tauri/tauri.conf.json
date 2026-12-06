@@ -39,7 +39,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE1MDU1M0JFMTdEQkFDQTQKUldTa3JOc1h2bE1GcFhFVjZ6WVFEZTlLUDl6OW1YNzJ1bnVHMmE0Z1hTWDMrMWlRNGJqTHlRcXMK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE3Q0Q0RjIxMkNDNUVFRgpSV1R2WHN3Uzh0UjhDcG8zRGltd2FKQTRsU2lGbmZrZ3c2VkEwYU5oVnFTYk5rNmltK0cyMnMwMQo=",
       "endpoints": ["https://releases.cekcok.my.id/cekcok-releases/kroma-latest.json"]
     }
   }
