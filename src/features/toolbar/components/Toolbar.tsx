@@ -16,37 +16,42 @@ export function Toolbar() {
   ];
 
   return (
-    <div className="w-8 bg-[#1a1a1e] border-r border-[var(--panel-border)] flex flex-col items-center py-1.5 gap-1 shrink-0">
+    <div className="w-8 bg-[var(--panel-header)] border-r border-[var(--panel-border)] flex flex-col items-center py-1.5 gap-1 shrink-0">
       {tools.map((t) => {
         const Icon = t.icon;
         const active = activeTool === t.id;
         return (
           <KromaTooltip key={t.id} label={t.label} shortcut={t.key} side="right">
             <button
+              type="button"
+              aria-label={t.label}
+              aria-pressed={active}
               onClick={() => setActiveTool(t.id)}
-              className={`w-6 h-6 rounded-[2px] flex items-center justify-center transition-colors ${
+              className={`w-6 h-6 rounded-[4px] flex items-center justify-center transition-colors cursor-pointer ${
                 active
-                  ? "bg-[#2563eb] text-white"
-                  : "text-zinc-400 hover:text-white hover:bg-[#2a2a32]"
+                  ? "bg-[var(--accent)] text-white"
+                  : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07]"
               }`}
             >
-              <Icon size={13} />
+              <Icon size={13} aria-hidden="true" />
             </button>
           </KromaTooltip>
         );
       })}
 
-      <div className="w-4 h-[1px] bg-[#2a2a32] my-0.5" />
+      <div className="w-4 h-[1px] bg-[var(--panel-border)] my-0.5" />
 
       <KromaTooltip label="Insert Title Overlay" shortcut="T" side="right">
         <button
+          type="button"
+          aria-label="Insert Title Overlay"
           onClick={() => {
             addTextClip();
             showToast("Inserted Title overlay at playhead");
           }}
-          className="w-6 h-6 rounded-[2px] flex items-center justify-center text-violet-400 hover:text-white hover:bg-violet-600/30 transition-colors"
+          className="w-6 h-6 rounded-[4px] flex items-center justify-center text-violet-400 hover:text-white hover:bg-violet-500/20 transition-colors cursor-pointer"
         >
-          <Type size={13} />
+          <Type size={13} aria-hidden="true" />
         </button>
       </KromaTooltip>
     </div>

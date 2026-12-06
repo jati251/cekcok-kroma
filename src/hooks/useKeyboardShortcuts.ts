@@ -1,6 +1,10 @@
 import { useEffect } from "react";
 import { getSequenceDuration, useEditorStore } from "../stores/useEditorStore";
 import { sharedAudioEngine } from "../engine/audioEngine";
+import { getLivePlayhead } from "../engine/playbackClock";
+
+const SHUTTLE_FORWARD = [1, 2, 4] as const;
+const SHUTTLE_REVERSE = [-1, -2, -4] as const;
 
 export function useKeyboardShortcuts() {
   useEffect(() => {
@@ -17,8 +21,32 @@ export function useKeyboardShortcuts() {
       }
 
       const st = useEditorStore.getState();
+
+      // Block timeline/editing shortcuts while a modal dialog is open
+      if (st.isExportOpen || st.isShortcutsOpen) {
+        if (e.key === "?" && st.isShortcutsOpen) {
+          st.setShortcutsOpen(false);
+        }
+        return;
+      }
+
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
+
+      // Escape: reset tool to selection or clear clip selection
+      if (e.key === "Escape") {
+        if (st.dragPayload) {
+          st.setDragPayload(null);
+          st.setDragCursor(null);
+          return;
+        }
+        if (st.activeTool !== "selection") {
+          st.setActiveTool("selection");
+        } else if (st.selectedClipId || st.selectedClipIds.length > 0) {
+          st.setSelectedClipId(null);
+        }
+        return;
+      }
 
       // Undo / Redo
       if (mod && key === "z") {
@@ -33,87 +61,190 @@ export function useKeyboardShortcuts() {
         return;
       }
 
-      // Split at Playhead (Ctrl+K)
-      if (mod && key === "k") {
+      // Select All Clips (Cmd/Ctrl+A)
+      if (mod && key === "a" && st.editorMode === "pro") {
+        e.preventDefault();
+        st.selectAllClips();
+        return;
+      }
+
+      // Split at Playhead (Cmd/Ctrl+K or Cmd/Ctrl+B)
+      if (mod && (key === "k" || key === "b")) {
         e.preventDefault();
         st.splitAtPlayhead();
         return;
       }
 
-      // Duplicate Clip (Ctrl+D)
+      // Duplicate Clip (Cmd/Ctrl+D)
       if (mod && key === "d") {
         e.preventDefault();
         if (st.selectedClipId) st.duplicateClip(st.selectedClipId);
         return;
       }
 
-      // Play / Pause
+      // Play / Pause (Space)
       if (e.code === "Space") {
         e.preventDefault();
+        const totalDur = getSequenceDuration(st.tracks);
+        if (!st.isPlaying && totalDur <= 0.01) {
+          st.showToast("Add media or choose a template first");
+          return;
+        }
         sharedAudioEngine.resume();
-        st.setIsPlaying(!st.isPlaying);
+        if (!st.isPlaying) {
+          st.setPlaybackRate(1);
+          if (getLivePlayhead() >= totalDur - 0.05) {
+            st.setPlayheadPosition(st.inPoint ?? 0);
+          }
+          st.setIsPlaying(true);
+        } else {
+          st.setIsPlaying(false);
+        }
         return;
       }
 
-      // Tools
-      if (!mod && key === "v") {
-        st.setActiveTool("selection");
-        return;
-      }
-      if (!mod && key === "c") {
-        st.setActiveTool("razor");
-        return;
-      }
-      if (!mod && key === "h") {
-        st.setActiveTool("hand");
-        return;
-      }
-      if (!mod && key === "t") {
+      // J / K / L Shuttle Controls (standard NLE transport)
+      if (!mod && !e.shiftKey && !e.altKey && key === "k") {
         e.preventDefault();
-        st.addTextClip();
-        st.showToast("Added Title overlay at playhead");
+        st.setPlaybackRate(1);
+        st.setIsPlaying(false);
         return;
       }
-      if (!mod && key === "s") {
-        st.toggleSnapping();
-        st.showToast(`Snapping ${!st.isSnapping ? "ON" : "OFF"}`);
+      if (!mod && !e.shiftKey && !e.altKey && key === "l") {
+        e.preventDefault();
+        const totalDur = getSequenceDuration(st.tracks);
+        if (totalDur <= 0.01) {
+          st.showToast("Add media or choose a template first");
+          return;
+        }
+        sharedAudioEngine.resume();
+        if (!st.isPlaying || st.playbackRate < 0) {
+          if (getLivePlayhead() >= totalDur - 0.05) {
+            st.setPlayheadPosition(st.inPoint ?? 0);
+          }
+          st.setPlaybackRate(1);
+          st.setIsPlaying(true);
+        } else {
+          const idx = SHUTTLE_FORWARD.indexOf(
+            st.playbackRate as (typeof SHUTTLE_FORWARD)[number]
+          );
+          const nextRate =
+            idx >= 0 && idx < SHUTTLE_FORWARD.length - 1
+              ? SHUTTLE_FORWARD[idx + 1]
+              : SHUTTLE_FORWARD[SHUTTLE_FORWARD.length - 1];
+          st.setPlaybackRate(nextRate);
+          st.showToast(`Shuttle ${nextRate}x`);
+        }
         return;
       }
-      if (!mod && key === "l") {
+      if (!mod && !e.shiftKey && !e.altKey && key === "j") {
+        e.preventDefault();
+        const totalDur = getSequenceDuration(st.tracks);
+        if (totalDur <= 0.01) return;
+        sharedAudioEngine.resume();
+        if (!st.isPlaying || st.playbackRate > 0) {
+          st.setPlaybackRate(-1);
+          st.setIsPlaying(true);
+          st.showToast("Shuttle -1x");
+        } else {
+          const idx = SHUTTLE_REVERSE.indexOf(
+            st.playbackRate as (typeof SHUTTLE_REVERSE)[number]
+          );
+          const nextRate =
+            idx >= 0 && idx < SHUTTLE_REVERSE.length - 1
+              ? SHUTTLE_REVERSE[idx + 1]
+              : SHUTTLE_REVERSE[SHUTTLE_REVERSE.length - 1];
+          st.setPlaybackRate(nextRate);
+          st.showToast(`Shuttle ${nextRate}x`);
+        }
+        return;
+      }
+
+      // Shift+L: Toggle Linked Selection
+      if (!mod && e.shiftKey && key === "l") {
         st.toggleLinkedSelection();
         st.showToast(`Linked Selection ${!st.linkedSelection ? "ON" : "OFF"}`);
         return;
       }
 
-      // Mark In / Out
-      if (!mod && key === "i") {
-        st.setInPoint(st.playheadPosition);
+      // Shift+Z (without mod) or \: Zoom Timeline to Fit
+      if ((!mod && e.shiftKey && key === "z") || (!mod && e.key === "\\")) {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("kroma:timeline-fit"));
         return;
       }
-      if (!mod && key === "o") {
-        st.setOutPoint(st.playheadPosition);
+
+      // Tools (Pro mode supports Razor/Hand; Easy mode keeps selection simple)
+      if (!mod && !e.shiftKey && key === "v") {
+        st.setActiveTool("selection");
+        return;
+      }
+      if (!mod && !e.shiftKey && (key === "c" || key === "b") && st.editorMode === "pro") {
+        st.setActiveTool("razor");
+        return;
+      }
+      if (!mod && !e.shiftKey && key === "h" && st.editorMode === "pro") {
+        st.setActiveTool("hand");
+        return;
+      }
+      if (!mod && !e.shiftKey && key === "t") {
+        e.preventDefault();
+        st.addTextClip();
+        st.showToast("Added Title overlay at playhead");
+        return;
+      }
+      if (!mod && !e.shiftKey && key === "q") {
+        e.preventDefault();
+        st.trimToPlayhead("left", true);
+        return;
+      }
+      if (!mod && !e.shiftKey && key === "w") {
+        e.preventDefault();
+        st.trimToPlayhead("right", true);
+        return;
+      }
+      if (!mod && !e.shiftKey && key === "s") {
+        st.toggleSnapping();
+        st.showToast(`Snapping ${!st.isSnapping ? "ON" : "OFF"}`);
+        return;
+      }
+
+      // Mark In / Out (Pro mode) & Alt+X to clear
+      if (!mod && !e.shiftKey && key === "i" && st.editorMode === "pro") {
+        st.setInPoint(getLivePlayhead());
+        return;
+      }
+      if (!mod && !e.shiftKey && key === "o" && st.editorMode === "pro") {
+        st.setOutPoint(getLivePlayhead());
+        return;
+      }
+      if (e.altKey && key === "x" && st.editorMode === "pro") {
+        st.setInPoint(null);
+        st.setOutPoint(null);
+        st.showToast("Cleared In/Out points");
         return;
       }
 
       // Delete / Ripple Delete
       if (e.key === "Delete" || e.key === "Backspace") {
-        if (st.selectedClipId) {
+        if (st.selectedClipIds.length > 0 || st.selectedClipId) {
           e.preventDefault();
-          if (e.shiftKey) st.rippleDeleteClip(st.selectedClipId);
-          else st.deleteClip(st.selectedClipId);
+          st.deleteSelectedClips(e.shiftKey || st.editorMode === "easy");
         }
         return;
       }
 
-      // Frame Stepping
+      // Frame Stepping (Arrow = 1 frame, Shift+Arrow = 1 second jump)
       if (e.key === "ArrowLeft") {
         e.preventDefault();
-        st.stepFrame(e.shiftKey ? -10 : -1);
+        const fps = Math.max(12, Math.round(st.project.fps || 30));
+        st.stepFrame(e.shiftKey ? -fps : -1);
         return;
       }
       if (e.key === "ArrowRight") {
         e.preventDefault();
-        st.stepFrame(e.shiftKey ? 10 : 1);
+        const fps = Math.max(12, Math.round(st.project.fps || 30));
+        st.stepFrame(e.shiftKey ? fps : 1);
         return;
       }
       if (e.key === "Home") {
@@ -128,12 +259,12 @@ export function useKeyboardShortcuts() {
       }
 
       // Zoom
-      if (e.key === "=" || e.key === "+") {
+      if (!mod && (e.key === "=" || e.key === "+")) {
         e.preventDefault();
         st.setZoomLevel(st.zoomLevel * 1.25);
         return;
       }
-      if (e.key === "-") {
+      if (!mod && e.key === "-") {
         e.preventDefault();
         st.setZoomLevel(st.zoomLevel / 1.25);
         return;

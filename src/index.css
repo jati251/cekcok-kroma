@@ -4,96 +4,231 @@
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-panel-bg: var(--panel-bg);
+  --color-panel-elevated: var(--panel-elevated);
   --color-panel-header: var(--panel-header);
+  --color-panel-input: var(--panel-input);
   --color-panel-border: var(--panel-border);
   --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
 }
 
 @layer base {
-  :root {
-    --background: #0f0f11;       /* Deep chrome & panel gutter */
-    --foreground: #d4d4d8;       /* Crisp neutral text */
-    --panel-bg: #18181b;         /* Primary docked panel surface */
-    --panel-header: #1f1f23;     /* Docked panel tab bar / menu bar */
-    --panel-border: #27272c;     /* 1px hairline border */
-    --accent: #3b82f6;           /* Precision NLE blue */
+  :root,
+  [data-theme="obsidian"] {
+    color-scheme: dark;
+    --background: #0a0b0e;
+    --foreground: #eceef2;
+    --muted: #8b909c;
+    --panel-bg: #121317;
+    --panel-elevated: #1b1d23;
+    --panel-header: #16181d;
+    --panel-input: #0d0e12;
+    --panel-border: rgba(255, 255, 255, 0.08);
+    --panel-border-strong: rgba(255, 255, 255, 0.15);
+    --accent: #e54868;
+    --accent-hover: #f2617e;
+    --accent-soft: rgba(229, 72, 104, 0.15);
+    --accent-glow: rgba(229, 72, 104, 0.22);
+    --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+    --scrollbar-track: transparent;
+    accent-color: #e54868;
+  }
+
+  [data-theme="cyan"] {
+    color-scheme: dark;
+    --background: #090b0e;
+    --foreground: #ebeff4;
+    --muted: #8493a3;
+    --panel-bg: #101318;
+    --panel-elevated: #191f27;
+    --panel-header: #14181f;
+    --panel-input: #0c0e13;
+    --panel-border: rgba(255, 255, 255, 0.08);
+    --panel-border-strong: rgba(255, 255, 255, 0.15);
+    --accent: #0ea5c9;
+    --accent-hover: #22c1e6;
+    --accent-soft: rgba(14, 165, 201, 0.15);
+    --accent-glow: rgba(14, 165, 201, 0.22);
+    --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+    --scrollbar-track: transparent;
+    accent-color: #0ea5c9;
+  }
+
+  [data-theme="ember"] {
+    color-scheme: dark;
+    --background: #0b0a0a;
+    --foreground: #f2eeeb;
+    --muted: #988e88;
+    --panel-bg: #131212;
+    --panel-elevated: #1d1b1b;
+    --panel-header: #171616;
+    --panel-input: #0e0d0d;
+    --panel-border: rgba(255, 255, 255, 0.08);
+    --panel-border-strong: rgba(255, 255, 255, 0.15);
+    --accent: #e07a24;
+    --accent-hover: #f08f3c;
+    --accent-soft: rgba(224, 122, 36, 0.15);
+    --accent-glow: rgba(224, 122, 36, 0.22);
+    --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+    --scrollbar-track: transparent;
+    accent-color: #e07a24;
   }
 
   * {
     box-sizing: border-box;
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
   }
 
   html,
   body,
   #root {
-    height: 100%;
-    width: 100%;
+    height: 100dvh;
+    width: 100dvw;
     margin: 0;
     padding: 0;
     overflow: hidden;
     background-color: var(--background);
     color: var(--foreground);
     font-size: 11px;
-    line-height: 1.35;
-    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", Roboto, sans-serif;
+    line-height: 1.4;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     user-select: none;
   }
 
-  /* Native-style slim desktop scrollbars */
-  ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
-  }
-  ::-webkit-scrollbar-track {
-    background: #141417;
-  }
-  ::-webkit-scrollbar-thumb {
-    background: #2f2f36;
-    border: 2px solid #141417;
-    border-radius: 4px;
-  }
-  ::-webkit-scrollbar-thumb:hover {
-    background: #44444e;
-  }
-  ::-webkit-scrollbar-corner {
-    background: #141417;
+  /* Crisp macOS-style accessible focus ring */
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 1.5px solid var(--accent);
+    outline-offset: 1px;
   }
 }
 
-/* Precision flat desktop slider (for zoom & master volume) */
+@supports not (scrollbar-color: auto) {
+  * {
+    scrollbar-width: auto;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--panel-border-strong);
+  }
+
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+}
+
+/* Container-query aware panels */
+.kroma-cq {
+  container-type: inline-size;
+}
+
+/* Flat, crisp desktop NLE panel surface (flush docking, no bloated web shadows) */
+.kroma-panel {
+  background-color: var(--panel-bg);
+}
+
+/* Precision compact desktop range slider */
 input[type="range"].kroma-slider {
   -webkit-appearance: none;
   appearance: none;
   background: transparent;
   cursor: pointer;
+  height: 16px;
 }
+
 input[type="range"].kroma-slider::-webkit-slider-runnable-track {
   height: 3px;
-  border-radius: 1px;
-  background: #2c2c33;
+  border-radius: 999px;
+  background: var(--panel-border-strong);
 }
+
 input[type="range"].kroma-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 9px;
-  height: 9px;
-  border-radius: 1px;
-  background: #d4d4d8;
-  border: 1px solid #111;
-  margin-top: -3px;
-}
-input[type="range"].kroma-slider::-webkit-slider-thumb:hover {
-  background: #ffffff;
-  border-color: #3b82f6;
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: #f4f5f7;
+  border: 1.5px solid var(--accent);
+  margin-top: -4px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+  transition: transform 100ms ease, background-color 100ms ease;
 }
 
-/* react-resizable-panels separator hover/active highlight */
+@media (hover: hover) {
+  input[type="range"].kroma-slider::-webkit-slider-thumb:hover {
+    transform: scale(1.14);
+    background: #ffffff;
+  }
+}
+
+/* Desktop 1px hairline resizable splitters with forgiving invisible grab handle */
 [data-separator] {
-  background-color: #0f0f11;
+  position: relative;
+  background-color: var(--panel-border);
+  transition: background-color 120ms ease;
+  flex-shrink: 0;
+  z-index: 10;
+}
+
+[data-separator]::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  background-color: transparent;
   transition: background-color 120ms ease;
 }
+
 [data-separator]:hover,
+[data-separator][data-separator="hover"],
+[data-separator][data-separator="active"],
 [data-separator][data-resize-handle-active] {
-  background-color: #3b82f6;
+  background-color: var(--accent);
+}
+
+[data-separator]:hover::after,
+[data-separator][data-separator="active"]::after,
+[data-separator][data-resize-handle-active]::after {
+  background-color: var(--accent-soft);
+}
+
+/* Neutral dark matte studio monitor recess (no noisy web dot grids) */
+.kroma-stage-bg {
+  background-color: #08090c;
+  background-image: radial-gradient(
+    ellipse at 50% 45%,
+    rgba(255, 255, 255, 0.018) 0%,
+    transparent 70%
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }

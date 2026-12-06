@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <!-- Cekcok Suite Flat Pitch-Black Tile -->
+  <rect x="0" y="0" width="1024" height="1024" rx="224" fill="#050507" />
+
+  <!-- Cekcok Kroma: Bold Geometric Film-Frame Bracket + Crimson-Rose Play Wedge -->
+  <!-- Left film-frame / timeline cut block (pure white) -->
+  <path
+    d="M 196 276
+       H 456
+       V 388
+       H 308
+       V 636
+       H 456
+       V 748
+       H 196
+       Z"
+    fill="#FFFFFF"
+  />
+  <!-- Right bold play-triangle wedge (Electric Crimson-Rose #FF2D55) -->
+  <polygon points="484,276 844,512 484,748" fill="#FF2D55" />
+</svg>

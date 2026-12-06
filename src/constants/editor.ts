@@ -10,9 +10,15 @@ import {
 export const DEFAULT_FPS = 30;
 
 export const ZOOM_LIMITS = {
-  MIN: 12,
-  MAX: 320,
+  MIN: 8,
+  MAX: 400,
   DEFAULT: 80,
+} as const;
+
+export const TRACK_HEIGHT_PX = {
+  compact: 36,
+  normal: 50,
+  tall: 68,
 } as const;
 
 export const DEFAULT_PROJECT: ProjectSettings = {

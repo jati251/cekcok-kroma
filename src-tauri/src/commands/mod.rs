@@ -1,4 +1,6 @@
-use std::process::Command;
+pub mod media;
+pub mod native_export;
+
 use tauri::State;
 use crate::state::{AppState, DocumentState, DragItem, Track};
 use crate::engine::overwrite::overwrite_clip;
@@ -18,65 +20,59 @@ pub struct VideoMetadata {
 
 #[tauri::command]
 pub fn get_video_metadata(path: &str) -> Result<VideoMetadata, String> {
-    // Probe format duration
-    let duration_output = Command::new("ffprobe")
+    let ffprobe = media::resolve_binary("ffprobe");
+    let output = media::silent_command(&ffprobe)
         .args([
             "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            path
+            "-show_entries", "format=duration:stream=codec_type,width,height",
+            "-of", "json",
+            path,
         ])
         .output()
         .map_err(|e| e.to_string())?;
 
-    let duration: f64 = if duration_output.status.success() {
-        String::from_utf8_lossy(&duration_output.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(10.0)
-    } else {
-        10.0
-    };
+    let mut duration: f64 = 10.0;
+    let mut width: u32 = 1920;
+    let mut height: u32 = 1080;
+    let mut has_audio = false;
 
-    // Probe video stream dimensions (width, height)
-    let stream_output = Command::new("ffprobe")
-        .args([
-            "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=width,height",
-            "-of", "csv=s=x:p=0",
-            path
-        ])
-        .output();
-
-    let mut width = 1920;
-    let mut height = 1080;
-    if let Ok(out) = stream_output {
-        if out.status.success() {
-            let dim_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let parts: Vec<&str> = dim_str.split('x').collect();
-            if parts.len() == 2 {
-                width = parts[0].parse().unwrap_or(1920);
-                height = parts[1].parse().unwrap_or(1080);
+    if output.status.success() {
+        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+            if let Some(d_str) = json
+                .get("format")
+                .and_then(|f| f.get("duration"))
+                .and_then(|d| d.as_str())
+            {
+                if let Ok(d) = d_str.parse::<f64>() {
+                    if d.is_finite() && d > 0.0 {
+                        duration = d;
+                    }
+                }
+            }
+            if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
+                for stream in streams {
+                    let ctype = stream
+                        .get("codec_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if ctype == "video" {
+                        if let Some(w) = stream.get("width").and_then(|v| v.as_u64()) {
+                            if w > 0 {
+                                width = w as u32;
+                            }
+                        }
+                        if let Some(h) = stream.get("height").and_then(|v| v.as_u64()) {
+                            if h > 0 {
+                                height = h as u32;
+                            }
+                        }
+                    } else if ctype == "audio" {
+                        has_audio = true;
+                    }
+                }
             }
         }
     }
-
-    // Check if audio stream exists
-    let audio_output = Command::new("ffprobe")
-        .args([
-            "-v", "error",
-            "-select_streams", "a",
-            "-show_entries", "stream=codec_type",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            path
-        ])
-        .output();
-
-    let has_audio = match audio_output {
-        Ok(out) => out.status.success() && !out.stdout.is_empty(),
-        Err(_) => true,
-    };
 
     Ok(VideoMetadata {
         duration,
@@ -87,88 +83,123 @@ pub fn get_video_metadata(path: &str) -> Result<VideoMetadata, String> {
 }
 
 #[tauri::command]
-pub fn get_audio_waveform(path: &str, points: usize) -> Result<Vec<f32>, String> {
-    let target_points = if points == 0 { 100 } else { points };
+pub async fn get_audio_waveform(path: String, points: usize) -> Result<Vec<f32>, String> {
+    let target_points = if points == 0 { 96 } else { points.clamp(16, 512) };
 
-    // Extract downsampled raw 16-bit PCM mono audio using ffmpeg with multi-threading
-    let output = Command::new("ffmpeg")
-        .args([
-            "-threads", "0",
-            "-i", path,
-            "-vn",
-            "-ac", "1",
-            "-filter:a", "aresample=4000",
-            "-f", "s16le",
-            "-",
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let src_path = std::path::PathBuf::from(&path);
+        let cache_file = media::cache_dir().ok().map(|dir| {
+            let sig = media::hash_file_signature(&src_path);
+            dir.join(format!("wf_{:x}_{}.json", sig, target_points))
+        });
 
-    if !output.status.success() || output.stdout.is_empty() {
-        // Fallback to generated subtle placeholder waveform
-        let mut fallback = Vec::with_capacity(target_points);
-        for i in 0..target_points {
-            let v = ((i as f32 * 0.2).sin().abs() * 0.6 + 0.2).min(1.0);
-            fallback.push(v);
-        }
-        return Ok(fallback);
-    }
-
-    let bytes = &output.stdout;
-    let sample_count = bytes.len() / 2;
-    if sample_count == 0 {
-        return Ok(vec![0.1; target_points]);
-    }
-
-    let chunk_size = (sample_count / target_points).max(1);
-    let mut waveform = Vec::with_capacity(target_points);
-
-    for chunk_idx in 0..target_points {
-        let start_sample = chunk_idx * chunk_size;
-        let end_sample = ((chunk_idx + 1) * chunk_size).min(sample_count);
-
-        let mut max_amp: i16 = 0;
-        for s in start_sample..end_sample {
-            let byte_idx = s * 2;
-            if byte_idx + 1 < bytes.len() {
-                let sample = i16::from_le_bytes([bytes[byte_idx], bytes[byte_idx + 1]]);
-                let abs_val = sample.saturating_abs();
-                if abs_val > max_amp {
-                    max_amp = abs_val;
+        if let Some(ref cf) = cache_file {
+            if let Ok(cached_str) = std::fs::read_to_string(cf) {
+                if let Ok(cached_peaks) = serde_json::from_str::<Vec<f32>>(&cached_str) {
+                    if cached_peaks.len() == target_points {
+                        return Ok(cached_peaks);
+                    }
                 }
             }
         }
 
-        // Normalize 0.0 to 1.0
-        let norm = (max_amp as f32 / 32767.0).clamp(0.05, 1.0);
-        waveform.push(norm);
-    }
+        let ffmpeg = media::resolve_binary("ffmpeg");
+        // Fast 1000 Hz mono PCM decode — 4x faster and 4x smaller than 4 kHz with clean peaks
+        let output = media::silent_command(&ffmpeg)
+            .args([
+                "-v", "error",
+                "-threads", "2",
+                "-i", &path,
+                "-vn",
+                "-ac", "1",
+                "-ar", "1000",
+                "-f", "s16le",
+                "-",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
 
-    Ok(waveform)
+        if !output.status.success() || output.stdout.is_empty() {
+            return Err("No audio stream available for waveform".to_string());
+        }
+
+        let bytes = &output.stdout;
+        let sample_count = bytes.len() / 2;
+        if sample_count == 0 {
+            return Ok(vec![0.08; target_points]);
+        }
+
+        let mut raw_peaks = Vec::with_capacity(target_points);
+        let mut global_max: f32 = 1.0;
+
+        for chunk_idx in 0..target_points {
+            let start_sample = (chunk_idx * sample_count) / target_points;
+            let end_sample = (((chunk_idx + 1) * sample_count) / target_points)
+                .max(start_sample + 1)
+                .min(sample_count);
+
+            let mut max_amp: i16 = 0;
+            for s in start_sample..end_sample {
+                let byte_idx = s * 2;
+                if byte_idx + 1 < bytes.len() {
+                    let sample = i16::from_le_bytes([bytes[byte_idx], bytes[byte_idx + 1]]);
+                    let abs_val = sample.saturating_abs();
+                    if abs_val > max_amp {
+                        max_amp = abs_val;
+                    }
+                }
+            }
+            let amp = max_amp as f32;
+            if amp > global_max {
+                global_max = amp;
+            }
+            raw_peaks.push(amp);
+        }
+
+        let norm_div = global_max.max(512.0);
+        let waveform: Vec<f32> = raw_peaks
+            .into_iter()
+            .map(|p| (p / norm_div).clamp(0.06, 1.0))
+            .collect();
+
+        if let Some(ref cf) = cache_file {
+            if let Ok(json_str) = serde_json::to_string(&waveform) {
+                let _ = std::fs::write(cf, json_str);
+            }
+        }
+
+        Ok(waveform)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn export_frame(path: &str, timestamp: f64, output_path: &str) -> Result<String, String> {
-    let t_str = format!("{:.3}", timestamp.max(0.0));
-    let output = Command::new("ffmpeg")
-        .args([
-            "-ss", &t_str,
-            "-hwaccel", "auto",
-            "-threads", "0",
-            "-i", path,
-            "-vframes", "1",
-            "-q:v", "2",
-            "-y",
-            output_path
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
+pub async fn export_frame(path: String, timestamp: f64, output_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ffmpeg = media::resolve_binary("ffmpeg");
+        let t_str = format!("{:.3}", timestamp.max(0.0));
+        let output = media::silent_command(&ffmpeg)
+            .args([
+                "-ss", &t_str,
+                "-threads", "0",
+                "-i", &path,
+                "-vframes", "1",
+                "-q:v", "2",
+                "-y",
+                &output_path,
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
 
-    if !output.status.success() {
-        return Err("Failed to export frame with FFmpeg".to_string());
-    }
+        if !output.status.success() {
+            return Err("Failed to export frame with FFmpeg".to_string());
+        }
 
-    Ok(output_path.to_string())
+        Ok(output_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

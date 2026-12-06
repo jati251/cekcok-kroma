@@ -41,6 +41,11 @@ export interface MediaAsset {
   kind: Exclude<MediaKind, "text">;
   src: string;          // Blob URL or Tauri convertFileSrc URL
   filePath?: string;    // Native path if imported via Tauri
+  format?: string;      // Source container extension e.g. "MP4", "MKV", "AVI"
+  codec?: string;       // Source codec e.g. "h264", "hevc", "prores"
+  isProxy?: boolean;    // True when FFmpeg created an edit-ready proxy
+  proxySrc?: string;    // Optional proxy media URL
+  status?: "loading" | "ready" | "error";
   duration: number;     // seconds (images default to 5s)
   width: number;
   height: number;
@@ -79,6 +84,8 @@ export interface TimelineClip {
   textStyle?: ClipTextStyle;
 }
 
+export type TrackHeight = "compact" | "normal" | "tall";
+
 export interface Track {
   id: string;
   name: string;
@@ -87,6 +94,7 @@ export interface Track {
   isMuted: boolean;
   isSolo: boolean;
   isHidden: boolean;
+  height?: TrackHeight;
   items: TimelineClip[];
 }
 
@@ -100,7 +108,21 @@ export interface ProjectSettings {
 
 export type Tool = "selection" | "razor" | "hand" | "text";
 
-export type ZoomMode = "fit" | "100%" | "50%" | "25%";
+export type ZoomMode = "fit" | "150%" | "100%" | "50%" | "25%";
+
+export type PreviewQuality = "auto" | "full" | "half" | "quarter";
+
+export interface BackgroundTask {
+  id: string;
+  label: string;
+  progress?: number; // 0..100 (omit for indeterminate)
+}
+
+export type StudioTheme = "obsidian" | "cyan" | "ember";
+
+export type EditorMode = "easy" | "pro";
+
+export type LeftDrawerTab = "templates" | "media" | "text" | "fx";
 
 export interface DragPayload {
   type: "asset";
