@@ -89,13 +89,13 @@ function resolveQualityParams(
 }
 
 /**
- * Hardware-composited GPU preview viewport shared by Pro Mode (ProgramMonitor)
+ * Single-Canvas WebGL2 GPU preview viewport shared by Pro Mode (ProgramMonitor)
  * and Easy Mode (EasyStage).
  *
- * Dynamically scales the virtual GPU stage backing store (`renderScale`) to match
- * preview quality & viewport pixels, eliminating full-4K/1080p offscreen rasterization
- * overhead on multi-layer timelines, while driving `sharedStageEngine` + `sharedAudioEngine`
- * with zero React re-renders during playback, scrubbing, or clip edits.
+ * Dynamically scales the WebGL2 backing store (`renderScale`) to match preview
+ * quality & viewport pixels, while driving `sharedStageEngine` + `sharedAudioEngine`
+ * with zero React re-renders during playback, scrubbing, or clip edits and zero
+ * redundant GPU redraws when paused or between identical media frames.
  */
 export function GpuPreviewStage({
   quality = "auto",
@@ -165,14 +165,14 @@ export function GpuPreviewStage({
     renderScaleRef.current = renderScale;
     qualityHintRef.current = qualityHint;
 
-    const renderW = Math.max(2, Math.round(pw * renderScale));
-    const renderH = Math.max(2, Math.round(ph * renderScale));
-    const cssScale = Math.min(vw / renderW, vh / renderH);
+    const fitScale = Math.min(vw / pw, vh / ph);
+    const displayW = Math.max(2, Math.round(pw * fitScale));
+    const displayH = Math.max(2, Math.round(ph * fitScale));
 
-    stage.style.width = `${renderW}px`;
-    stage.style.height = `${renderH}px`;
+    stage.style.width = `${displayW}px`;
+    stage.style.height = `${displayH}px`;
     stage.style.backgroundColor = st.project.backgroundColor || "#000000";
-    stage.style.transform = `translate(-50%, -50%) scale(${cssScale})`;
+    stage.style.transform = "translate(-50%, -50%)";
   };
 
   // Recompute virtual stage dimensions whenever viewport resizes or project/quality changes
@@ -271,6 +271,13 @@ export function GpuPreviewStage({
     flushPausedSync();
     onMeterUpdateRef.current?.({ left: 0, right: 0 });
 
+    // Re-composite once whenever a paused video seek/load or image decode completes
+    sharedStageEngine.setOnFrameReady(() => {
+      if (!useEditorStore.getState().isPlaying) {
+        schedulePausedSync(false, false);
+      }
+    });
+
     // Listen to playhead scrubbing without React re-renders
     const unsubPlayhead = subscribePlayhead((_pos, playing) => {
       if (playing) return;
@@ -304,6 +311,7 @@ export function GpuPreviewStage({
     });
 
     return () => {
+      sharedStageEngine.setOnFrameReady(null);
       unsubPlayhead();
       unsubStore();
       if (rafId) cancelAnimationFrame(rafId);

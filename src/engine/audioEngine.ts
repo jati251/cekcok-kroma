@@ -1,8 +1,10 @@
 import { TimelineClip, Track } from "../types/editor";
 
 interface AudioSlot {
-  clipId: string;
+  slotId: string;
   src: string;
+  assignedClipId: string | null;
+  assignedTrackId: string | null;
   element: HTMLAudioElement;
   sourceNode: MediaElementAudioSourceNode | null;
   gainNode: GainNode | null;
@@ -21,6 +23,12 @@ interface PairedVideoAudioNode {
   sourceNode: MediaElementAudioSourceNode;
   gainNode: GainNode;
   lastGain: number;
+}
+
+interface ActiveAudioTrackRange {
+  src: string;
+  endTimeline: number;
+  endSource: number;
 }
 
 function setAudioPreservesPitch(el: HTMLAudioElement): void {
@@ -107,7 +115,7 @@ function isSyncedWithVideo(
 }
 
 /**
- * Native-Hardware-First Multi-Track Audio Engine.
+ * Native-Hardware-First Multi-Track Audio Engine with `src`-keyed Decoder Pool.
  *
  * CRITICAL FOR MACOS WKWEBVIEW (TAURI):
  * During live editor playback, we NEVER attach `AudioContext.createMediaElementSource()`
@@ -116,7 +124,8 @@ function isSyncedWithVideo(
  * software ring buffer, causing severe video stuttering and audio drop-outs.
  *
  * Instead, live playback drives native `element.muted` / `element.volume` directly on
- * CoreAudio's hardware mixer with zero `playbackRate` thrashing and computes zero-CPU
+ * CoreAudio's hardware mixer with zero `playbackRate` thrashing, pools standalone `<audio>`
+ * elements by `src` so split cuts reuse warm decoders seamlessly, and computes zero-CPU
  * VU meter levels from clip waveform envelopes. WebAudio routing is engaged ONLY when
  * browser MediaRecorder export explicitly requests `getExportStream()`.
  */
@@ -133,6 +142,7 @@ export class KromaAudioEngine {
   // Only true when browser export needs a MediaStreamAudioDestinationNode capture
   private webAudioExportMode = false;
 
+  private nextSlotSeq = 1;
   private slots: Map<string, AudioSlot> = new Map();
   private pairedVideoNodes: Map<HTMLVideoElement, PairedVideoAudioNode> = new Map();
   private controlledVideos: Set<HTMLVideoElement> = new Set();
@@ -147,12 +157,13 @@ export class KromaAudioEngine {
 
   // Pre-allocated scratch collections (zero per-frame heap allocations)
   private scratchVisibleVideos = new Map<string, TimelineClip>();
-  private scratchActiveSlotIds = new Set<string>();
-  private scratchAllAudioClipIds = new Set<string>();
-  private scratchKeepSlotIds = new Set<string>();
+  private scratchClaimedSlotIds = new Set<string>();
+  private scratchAllAudioSrcs = new Set<string>();
+  private scratchKeepAudioSrcs = new Set<string>();
   private scratchUpcomingClips: TimelineClip[] = [];
   private scratchActivePairedVideos = new Set<HTMLVideoElement>();
-  private scratchInactiveEvict: [string, AudioSlot][] = [];
+  private scratchActiveByTrack = new Map<string, ActiveAudioTrackRange>();
+  private scratchInactiveEvict: AudioSlot[] = [];
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -275,17 +286,8 @@ export class KromaAudioEngine {
     this.pairedVideoNodes.delete(videoEl);
   }
 
-  private getOrCreateSlot(clip: TimelineClip): AudioSlot | null {
-    if (!clip.src) return null;
-    const existing = this.slots.get(clip.id);
-    if (existing && existing.src === clip.src) {
-      existing.lastUsedAt = performance.now();
-      return existing;
-    }
-
-    if (existing) {
-      this.disposeSlot(clip.id);
-    }
+  private createAudioSlot(src: string, clipId: string | null, trackId: string | null): AudioSlot | null {
+    if (!src) return null;
 
     const el = document.createElement("audio");
     el.crossOrigin = "anonymous";
@@ -307,9 +309,12 @@ export class KromaAudioEngine {
       el.volume = 1;
     }
 
+    const slotId = `aslot_${this.nextSlotSeq++}`;
     const slot: AudioSlot = {
-      clipId: clip.id,
-      src: clip.src,
+      slotId,
+      src,
+      assignedClipId: clipId,
+      assignedTrackId: trackId,
       element: el,
       sourceNode,
       gainNode,
@@ -343,13 +348,70 @@ export class KromaAudioEngine {
       }
     });
 
-    el.src = clip.src;
-    this.slots.set(clip.id, slot);
+    el.src = src;
+    this.slots.set(slotId, slot);
     return slot;
   }
 
-  private disposeSlot(clipId: string): void {
-    const slot = this.slots.get(clipId);
+  private acquireAudioSlot(
+    clip: TimelineClip,
+    targetSourceTime: number,
+    claimedSlotIds: Set<string>,
+    now: number
+  ): AudioSlot | null {
+    if (!clip.src) return null;
+
+    // 1. Exact clip match on an unclaimed slot
+    for (const slot of this.slots.values()) {
+      if (
+        !claimedSlotIds.has(slot.slotId) &&
+        slot.src === clip.src &&
+        slot.assignedClipId === clip.id
+      ) {
+        claimedSlotIds.add(slot.slotId);
+        slot.lastUsedAt = now;
+        slot.assignedTrackId = clip.trackId;
+        return slot;
+      }
+    }
+
+    // 2. Reuse an unclaimed warm slot with matching `src` (seamless across split cuts!)
+    let bestSlot: AudioSlot | null = null;
+    let bestScore = Number.POSITIVE_INFINITY;
+
+    for (const slot of this.slots.values()) {
+      if (claimedSlotIds.has(slot.slotId) || slot.src !== clip.src) continue;
+      const timeDiff = Math.abs(slot.element.currentTime - targetSourceTime);
+      const trackPenalty = slot.assignedTrackId === clip.trackId ? 0 : 1000;
+      const playingBonus = !slot.element.paused && timeDiff < 0.2 ? -500 : 0;
+      const score = trackPenalty + playingBonus + timeDiff;
+      if (score < bestScore) {
+        bestScore = score;
+        bestSlot = slot;
+      }
+    }
+
+    if (bestSlot) {
+      claimedSlotIds.add(bestSlot.slotId);
+      bestSlot.lastUsedAt = now;
+      bestSlot.assignedClipId = clip.id;
+      bestSlot.assignedTrackId = clip.trackId;
+      const timeDiff = Math.abs(bestSlot.element.currentTime - targetSourceTime);
+      bestSlot.hasInitialSeek = bestSlot.element.readyState >= 1 && timeDiff <= 0.1;
+      return bestSlot;
+    }
+
+    // 3. Allocate a new audio decoder slot
+    const created = this.createAudioSlot(clip.src, clip.id, clip.trackId);
+    if (created) {
+      claimedSlotIds.add(created.slotId);
+      created.lastUsedAt = now;
+    }
+    return created;
+  }
+
+  private disposeSlot(slotId: string): void {
+    const slot = this.slots.get(slotId);
     if (!slot) return;
     slot.disposed = true;
     try {
@@ -361,7 +423,7 @@ export class KromaAudioEngine {
     } catch {
       // ignore
     }
-    this.slots.delete(clipId);
+    this.slots.delete(slotId);
   }
 
   private applyWebAudioGain(
@@ -460,17 +522,19 @@ export class KromaAudioEngine {
       }
     }
 
-    const activeSlotIds = this.scratchActiveSlotIds;
-    const allAudioClipIds = this.scratchAllAudioClipIds;
-    const keepSlotIds = this.scratchKeepSlotIds;
+    const claimedSlotIds = this.scratchClaimedSlotIds;
+    const allAudioSrcs = this.scratchAllAudioSrcs;
+    const keepAudioSrcs = this.scratchKeepAudioSrcs;
     const upcomingStandaloneClips = this.scratchUpcomingClips;
     const activePairedVideos = this.scratchActivePairedVideos;
+    const activeByTrack = this.scratchActiveByTrack;
 
-    activeSlotIds.clear();
-    allAudioClipIds.clear();
-    keepSlotIds.clear();
+    claimedSlotIds.clear();
+    allAudioSrcs.clear();
+    keepAudioSrcs.clear();
     upcomingStandaloneClips.length = 0;
     activePairedVideos.clear();
+    activeByTrack.clear();
 
     let combinedMeterEnergy = 0;
 
@@ -484,7 +548,7 @@ export class KromaAudioEngine {
       for (let ci = 0; ci < items.length; ci++) {
         const clip = items[ci];
         if (!clip.src) continue;
-        allAudioClipIds.add(clip.id);
+        allAudioSrcs.add(clip.src);
 
         const clipEnd = clip.start + clip.duration;
         const isActive = playhead >= clip.start && playhead < clipEnd;
@@ -503,10 +567,6 @@ export class KromaAudioEngine {
             : undefined;
 
         if (pairedVideoEl) {
-          if (this.slots.has(clip.id)) {
-            this.disposeSlot(clip.id);
-          }
-
           if (isActive && effectivePlaying) {
             const localTime = playhead - clip.start;
             const fade = computeFadeGain(
@@ -550,7 +610,7 @@ export class KromaAudioEngine {
         }
 
         if (isActive || isUpcoming || isRecentlyPlayed) {
-          keepSlotIds.add(clip.id);
+          keepAudioSrcs.add(clip.src);
         }
 
         if (!isActive) {
@@ -560,27 +620,23 @@ export class KromaAudioEngine {
           continue;
         }
 
-        activeSlotIds.add(clip.id);
-
         if (!effectivePlaying) {
-          const existing = this.slots.get(clip.id);
-          if (existing) {
-            this.applySlotGain(existing, 0, true);
-            if (!existing.element.paused) existing.element.pause();
-          }
           continue;
         }
 
-        const slot = this.getOrCreateSlot(clip);
+        const localTime = playhead - clip.start;
+        const rawSourceTime = clip.trimIn + localTime * clip.speed;
+        const slot = this.acquireAudioSlot(clip, rawSourceTime, claimedSlotIds, now);
         if (!slot) continue;
 
+        activeByTrack.set(track.id, {
+          src: clip.src,
+          endTimeline: clipEnd,
+          endSource: clip.trimIn + clip.duration * clip.speed,
+        });
+
         const el = slot.element;
-        const localTime = playhead - clip.start;
-        const targetSourceTime = clampAudioTime(
-          el,
-          clip,
-          clip.trimIn + localTime * clip.speed
-        );
+        const targetSourceTime = clampAudioTime(el, clip, rawSourceTime);
 
         const fade = computeFadeGain(
           localTime,
@@ -687,9 +743,37 @@ export class KromaAudioEngine {
       }
       for (let i = 0; i < upcomingStandaloneClips.length; i++) {
         const clip = upcomingStandaloneClips[i];
-        if (this.slots.size >= MAX_AUDIO_SLOTS && !this.slots.has(clip.id)) break;
-        const slot = this.getOrCreateSlot(clip);
+        if (!clip.src) continue;
+
+        // Skip pre-warming contiguous split continuation on the same track
+        const activeOnTrack = activeByTrack.get(clip.trackId);
+        if (
+          activeOnTrack &&
+          activeOnTrack.src === clip.src &&
+          Math.abs(clip.start - activeOnTrack.endTimeline) < 0.06 &&
+          Math.abs(clip.trimIn - activeOnTrack.endSource) < 0.12
+        ) {
+          continue;
+        }
+
+        let slot: AudioSlot | null = null;
+        for (const s of this.slots.values()) {
+          if (!claimedSlotIds.has(s.slotId) && s.src === clip.src) {
+            slot = s;
+            break;
+          }
+        }
+        if (!slot) {
+          if (this.slots.size >= MAX_AUDIO_SLOTS) break;
+          slot = this.createAudioSlot(clip.src, clip.id, clip.trackId);
+        }
         if (!slot) continue;
+
+        claimedSlotIds.add(slot.slotId);
+        slot.assignedClipId = clip.id;
+        slot.assignedTrackId = clip.trackId;
+        slot.lastUsedAt = now;
+
         this.applySlotGain(slot, 0, true);
         const el = slot.element;
         if (!el.paused) el.pause();
@@ -710,11 +794,13 @@ export class KromaAudioEngine {
       }
     }
 
-    // Pause inactive slots & evict deleted or distant clips
-    for (const [id, slot] of this.slots.entries()) {
-      if (!allAudioClipIds.has(id) || (!activeSlotIds.has(id) && !keepSlotIds.has(id))) {
-        this.disposeSlot(id);
-      } else if (!activeSlotIds.has(id)) {
+    // Pause unclaimed slots & evict deleted or distant audio sources
+    for (const [slotId, slot] of this.slots.entries()) {
+      if (claimedSlotIds.has(slotId)) continue;
+
+      if (!allAudioSrcs.has(slot.src) || !keepAudioSrcs.has(slot.src)) {
+        this.disposeSlot(slotId);
+      } else {
         this.applySlotGain(slot, 0, true);
         if (!slot.element.paused) {
           slot.element.pause();
@@ -722,19 +808,19 @@ export class KromaAudioEngine {
       }
     }
 
-    // Hard LRU cap on inactive standalone slots
+    // Hard LRU cap on unclaimed standalone slots
     if (this.slots.size > MAX_AUDIO_SLOTS) {
       const inactive = this.scratchInactiveEvict;
       inactive.length = 0;
-      for (const pair of this.slots.entries()) {
-        if (!activeSlotIds.has(pair[0])) {
-          inactive.push(pair);
+      for (const slot of this.slots.values()) {
+        if (!claimedSlotIds.has(slot.slotId)) {
+          inactive.push(slot);
         }
       }
-      inactive.sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+      inactive.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
       let excess = this.slots.size - MAX_AUDIO_SLOTS;
       for (let i = 0; i < inactive.length && excess > 0; i++) {
-        this.disposeSlot(inactive[i][0]);
+        this.disposeSlot(inactive[i].slotId);
         excess--;
       }
       inactive.length = 0;

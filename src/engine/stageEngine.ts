@@ -1,5 +1,9 @@
 import { ClipColorGrade, ProjectSettings, TimelineClip, Track } from "../types/editor";
 import { sharedAudioEngine } from "./audioEngine";
+import {
+  CompositorLayer,
+  KromaWebGLCompositor,
+} from "./webglCompositor";
 
 export interface StageSyncOptions {
   /** Preview quality hint: 1 = Full, 0.5 = Balanced, 0.25 = Ultra-light (controls blur & decoder pool) */
@@ -8,7 +12,7 @@ export interface StageSyncOptions {
   renderScale?: number;
   /** Global transport shuttle multiplier (e.g. -4, -2, -1, 1, 2, 4) */
   playbackRate?: number;
-  /** Skip CSS color/blur filters for maximum GPU throughput */
+  /** Skip GPU color/blur shader effects for maximum throughput */
   bypassEffects?: boolean;
   /** True while actively dragging the playhead scrub bar (uses fastSeek & skips lookahead pre-warm) */
   isScrubbing?: boolean;
@@ -27,12 +31,33 @@ export interface StageSyncResult {
   masterVideoClipId: string | null;
   /** Map of pooled visible video clip IDs (active + pre-warmed) to their mounted <video> elements */
   activeVideoElements: Map<string, HTMLVideoElement>;
+  /** True when the GPU compositor actually executed a draw pass on this tick */
+  renderedFrame?: boolean;
 }
 
-interface VideoLayerEntry {
-  clipId: string;
+interface VideoFrameMetadata {
+  presentationTime: number;
+  expectedDisplayTime: number;
+  width: number;
+  height: number;
+  mediaTime: number;
+  presentedFrames: number;
+}
+
+type VideoFrameCallback = (now: number, metadata: VideoFrameMetadata) => void;
+
+type HTMLVideoElementWithRvfc = HTMLVideoElement & {
+  requestVideoFrameCallback?: (cb: VideoFrameCallback) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
+
+interface VideoDecoderSlot {
+  /** Stable slot ID used as the WebGL texture pool key */
+  slotId: string;
   src: string;
-  el: HTMLVideoElement;
+  el: HTMLVideoElementWithRvfc;
+  assignedClipId: string | null;
+  assignedTrackId: string | null;
   disposed: boolean;
   isPlayPending: boolean;
   hasInitialSeek: boolean;
@@ -42,42 +67,27 @@ interface VideoLayerEntry {
   pendingPausedSeek: number | null;
   pendingPausedFast: boolean;
   lastUsedAt: number;
-  // Dirty-checked style caches to avoid redundant DOM writes on steady playback frames
-  lastTransform: string;
-  lastOpacity: string;
-  lastFilter: string;
-  lastZIndex: string;
-  lastVisibility: string;
-  lastWillChange: string;
-  isVisible: boolean;
+  // Dirty-frame tracking
+  hasRvfc: boolean;
+  rvfcHandle: number | null;
+  frameCounter: number;
+  lastUploadedFrameCounter: number;
+  lastUploadedMediaTime: number;
 }
 
-interface ImageLayerEntry {
-  clipId: string;
+interface ImagePoolEntry {
   src: string;
+  slotKey: string;
   el: HTMLImageElement;
   loaded: boolean;
-  lastTransform: string;
-  lastOpacity: string;
-  lastFilter: string;
-  lastZIndex: string;
-  lastVisibility: string;
-  lastWillChange: string;
-  isVisible: boolean;
+  dirty: boolean;
+  lastUsedAt: number;
 }
 
-interface TextLayerEntry {
-  clipId: string;
-  outer: HTMLDivElement;
-  inner: HTMLDivElement;
-  lastTransform: string;
-  lastOpacity: string;
-  lastZIndex: string;
-  lastVisibility: string;
-  lastWillChange: string;
-  lastStyleSig: string;
-  lastText: string;
-  isVisible: boolean;
+interface ActiveTrackRange {
+  src: string;
+  endTimeline: number;
+  endSource: number;
 }
 
 const PRELOAD_AHEAD_SEC = 2.5;
@@ -99,10 +109,8 @@ function setVideoPreservesPitch(video: HTMLVideoElement): void {
   }
 }
 
-function buildCssFilter(
+function buildSnapshotCssFilter(
   g: ClipColorGrade,
-  quality: number,
-  renderScale: number,
   bypassEffects: boolean
 ): string {
   if (bypassEffects) return "none";
@@ -110,7 +118,7 @@ function buildCssFilter(
   const hasContrast = g.contrast !== 100;
   const hasSaturate = g.saturate !== 100;
   const hasHue = g.hue !== 0;
-  const hasBlur = g.blur > 0 && quality > 0.25;
+  const hasBlur = g.blur > 0;
   if (!hasBrightness && !hasContrast && !hasSaturate && !hasHue && !hasBlur) {
     return "none";
   }
@@ -119,10 +127,7 @@ function buildCssFilter(
   if (hasContrast) parts.push(`contrast(${g.contrast}%)`);
   if (hasSaturate) parts.push(`saturate(${g.saturate}%)`);
   if (hasHue) parts.push(`hue-rotate(${g.hue}deg)`);
-  if (hasBlur) {
-    const scaledBlur = Math.max(0.5, g.blur * Math.min(quality, renderScale));
-    parts.push(`blur(${scaledBlur.toFixed(2)}px)`);
-  }
+  if (hasBlur) parts.push(`blur(${g.blur.toFixed(2)}px)`);
   return parts.join(" ");
 }
 
@@ -148,15 +153,6 @@ function hexToRgba(hex: string, alphaPercent: number): string {
   const g = parseInt(clean.slice(2, 4), 16) || 0;
   const b = parseInt(clean.slice(4, 6), 16) || 0;
   return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alphaPercent / 100))})`;
-}
-
-function buildVisualTransform(clip: TimelineClip, renderScale: number): string {
-  const { x, y, scale, rotation, flipH, flipV } = clip.transform;
-  const tx = Math.round(x * renderScale * 100) / 100;
-  const ty = Math.round(y * renderScale * 100) / 100;
-  const sx = (scale / 100) * (flipH ? -1 : 1);
-  const sy = (scale / 100) * (flipV ? -1 : 1);
-  return `translate3d(${tx}px, ${ty}px, 0) rotate(${rotation}deg) scale(${sx}, ${sy})`;
 }
 
 function clampSourceTime(video: HTMLVideoElement, clip: TimelineClip, rawTarget: number): number {
@@ -186,52 +182,96 @@ function seekVideoElement(video: HTMLVideoElement, target: number, fast: boolean
 }
 
 /**
- * Zero-copy Hardware GPU Preview Stage Engine.
+ * Single-Canvas WebGL2 GPU Preview Stage Engine with `src`-keyed Media Decoder Pool.
  *
- * Mounts pooled native <video>, <img>, and text <div> elements directly inside a
- * resolution-scaled virtual stage container so macOS WKWebView (CoreAnimation/VideoToolbox)
- * and Windows WebView2 (DirectComposition) composite multiple video streams entirely
- * on the GPU with zero Canvas2D texture readbacks and true resolution scaling.
+ * - Composites all video, image, and cached text layers onto a single WebGL2 `<canvas>`
+ *   (with automatic Canvas2D fallback), eliminating stacked DOM compositor layers and CSS filter overhead.
+ * - Pools `<video>` decoders by media `src` rather than `clip.id` so split clips of the same
+ *   source file seamlessly reuse the warm playing decoder across cuts with zero seek/setup stutter.
+ * - Tracks decoded video frames via `requestVideoFrameCallback` + scene signature hashing to
+ *   skip redundant GPU redraws on static or paused frames.
  */
 export class KromaStageEngine {
   private container: HTMLDivElement | null = null;
-  private videoPool = new Map<string, VideoLayerEntry>();
-  private imagePool = new Map<string, ImageLayerEntry>();
-  private textPool = new Map<string, TextLayerEntry>();
-  private lastBgColor = "";
+  private decoderHost: HTMLDivElement | null = null;
+  private compositor: KromaWebGLCompositor | null = null;
+
+  private nextSlotSeq = 1;
+  private videoSlots = new Map<string, VideoDecoderSlot>();
+  private imagePool = new Map<string, ImagePoolEntry>();
+
+  private lastRenderedSceneSig = "";
+  private forceRedraw = true;
+  private onFrameReadyCb: (() => void) | null = null;
 
   // Pre-allocated scratch collections reused across every rAF tick (zero GC churn)
-  private scratchExistingVideoIds = new Set<string>();
-  private scratchActiveVideoIds = new Set<string>();
-  private scratchKeepVideoIds = new Set<string>();
-  private scratchExistingImageIds = new Set<string>();
-  private scratchActiveImageIds = new Set<string>();
+  private scratchExistingVideoSrcs = new Set<string>();
+  private scratchKeepVideoSrcs = new Set<string>();
+  private scratchExistingImageSrcs = new Set<string>();
   private scratchExistingTextIds = new Set<string>();
-  private scratchActiveTextIds = new Set<string>();
+  private scratchClaimedSlotIds = new Set<string>();
   private scratchUpcomingVideos: TimelineClip[] = [];
   private scratchUpcomingImages: TimelineClip[] = [];
   private scratchActiveVideoElements = new Map<string, HTMLVideoElement>();
-  private scratchInactiveEvict: [string, VideoLayerEntry][] = [];
+  private scratchLayers: CompositorLayer[] = [];
+  private scratchUploadedSlots: VideoDecoderSlot[] = [];
+  private scratchUploadedImages: ImagePoolEntry[] = [];
+  private scratchActiveByTrack = new Map<string, ActiveTrackRange>();
+  private scratchInactiveEvict: VideoDecoderSlot[] = [];
+
+  private ensureCompositor(): KromaWebGLCompositor {
+    if (!this.compositor) {
+      this.compositor = new KromaWebGLCompositor(() => {
+        this.forceRedraw = true;
+        this.lastRenderedSceneSig = "";
+        this.onFrameReadyCb?.();
+      });
+    }
+    return this.compositor;
+  }
+
+  private ensureDecoderHost(): HTMLDivElement {
+    if (!this.decoderHost) {
+      const host = document.createElement("div");
+      host.style.position = "absolute";
+      host.style.left = "0";
+      host.style.top = "0";
+      host.style.width = "1px";
+      host.style.height = "1px";
+      host.style.opacity = "0";
+      host.style.pointerEvents = "none";
+      host.style.overflow = "hidden";
+      host.style.zIndex = "-1";
+      host.setAttribute("aria-hidden", "true");
+      this.decoderHost = host;
+    }
+    return this.decoderHost;
+  }
+
+  public setOnFrameReady(cb: (() => void) | null): void {
+    this.onFrameReadyCb = cb;
+  }
 
   public attachContainer(container: HTMLDivElement): void {
     if (this.container === container) return;
     this.container = container;
-    this.lastBgColor = "";
+    this.forceRedraw = true;
+    this.lastRenderedSceneSig = "";
 
-    // Re-attach any warm pooled elements (e.g. switching between Easy & Pro mode)
-    for (const entry of this.videoPool.values()) {
-      if (entry.el.parentElement !== container) {
-        container.appendChild(entry.el);
-      }
+    const host = this.ensureDecoderHost();
+    if (host.parentElement !== container) {
+      container.appendChild(host);
     }
-    for (const entry of this.imagePool.values()) {
-      if (entry.el.parentElement !== container) {
-        container.appendChild(entry.el);
-      }
+
+    const comp = this.ensureCompositor();
+    if (comp.canvas.parentElement !== container) {
+      container.appendChild(comp.canvas);
     }
-    for (const entry of this.textPool.values()) {
-      if (entry.outer.parentElement !== container) {
-        container.appendChild(entry.outer);
+
+    // Ensure any warm pooled <video> elements stay mounted inside the hidden decoder host
+    for (const slot of this.videoSlots.values()) {
+      if (slot.el.parentElement !== host) {
+        host.appendChild(slot.el);
       }
     }
   }
@@ -242,54 +282,54 @@ export class KromaStageEngine {
     this.container = null;
   }
 
-  private getOrCreateVideoEntry(clip: TimelineClip): VideoLayerEntry | null {
-    if (!clip.src || !this.container) return null;
-    const existing = this.videoPool.get(clip.id);
-    if (existing && existing.src === clip.src) {
-      existing.lastUsedAt = performance.now();
-      if (!existing.el.poster && clip.thumbnail) {
-        existing.el.poster = clip.thumbnail;
-      }
-      if (existing.el.parentElement !== this.container) {
-        this.container.appendChild(existing.el);
-      }
-      return existing;
+  private registerRvfc(slot: VideoDecoderSlot): void {
+    const video = slot.el;
+    if (typeof video.requestVideoFrameCallback !== "function") {
+      slot.hasRvfc = false;
+      return;
     }
+    slot.hasRvfc = true;
+    const onFrame: VideoFrameCallback = () => {
+      if (slot.disposed) return;
+      slot.frameCounter++;
+      if (video.paused) {
+        this.onFrameReadyCb?.();
+      }
+      if (typeof video.requestVideoFrameCallback === "function") {
+        slot.rvfcHandle = video.requestVideoFrameCallback(onFrame);
+      }
+    };
+    slot.rvfcHandle = video.requestVideoFrameCallback(onFrame);
+  }
 
-    if (existing) {
-      this.releaseVideoEntry(clip.id);
-    }
+  private createVideoSlot(src: string, clipId: string | null, trackId: string | null): VideoDecoderSlot | null {
+    if (!src || !this.container) return null;
+    const host = this.ensureDecoderHost();
 
-    const video = document.createElement("video");
+    const video = document.createElement("video") as HTMLVideoElementWithRvfc;
     video.crossOrigin = "anonymous";
     video.muted = true; // Unmuted & routed automatically by KromaAudioEngine when paired
     video.playsInline = true;
     video.preload = "auto";
     video.disableRemotePlayback = true;
     setVideoPreservesPitch(video);
-    if (clip.thumbnail) {
-      video.poster = clip.thumbnail;
-    }
 
-    // Base GPU-composited full-stage aspect-fit styling
+    // Keep 1x1 hidden in DOM so WebKit/AVFoundation & WebView2 keep hardware decoding alive
     video.style.position = "absolute";
-    video.style.inset = "0";
-    video.style.width = "100%";
-    video.style.height = "100%";
-    video.style.objectFit = "contain";
-    video.style.transformOrigin = "center center";
-    video.style.pointerEvents = "none";
-    video.style.willChange = "auto";
-    video.style.visibility = "hidden";
+    video.style.left = "0";
+    video.style.top = "0";
+    video.style.width = "1px";
+    video.style.height = "1px";
     video.style.opacity = "0";
-    video.style.zIndex = "-1";
-    video.style.transform = "translate3d(0px, 0px, 0)";
-    video.style.filter = "none";
+    video.style.pointerEvents = "none";
 
-    const entry: VideoLayerEntry = {
-      clipId: clip.id,
-      src: clip.src,
+    const slotId = `vslot_${this.nextSlotSeq++}`;
+    const slot: VideoDecoderSlot = {
+      slotId,
+      src,
       el: video,
+      assignedClipId: clipId,
+      assignedTrackId: trackId,
       disposed: false,
       isPlayPending: false,
       hasInitialSeek: false,
@@ -299,238 +339,189 @@ export class KromaStageEngine {
       pendingPausedSeek: null,
       pendingPausedFast: false,
       lastUsedAt: performance.now(),
-      lastTransform: "translate3d(0px, 0px, 0)",
-      lastOpacity: "0",
-      lastFilter: "none",
-      lastZIndex: "-1",
-      lastVisibility: "hidden",
-      lastWillChange: "auto",
-      isVisible: false,
+      hasRvfc: false,
+      rvfcHandle: null,
+      frameCounter: 0,
+      lastUploadedFrameCounter: -1,
+      lastUploadedMediaTime: -1,
     };
 
-    // When a paused scrub seek finishes, immediately flush the latest queued scrub target
+    const markDecodedFrameReady = () => {
+      if (slot.disposed) return;
+      slot.frameCounter++;
+      if (video.paused) {
+        this.onFrameReadyCb?.();
+      }
+    };
+
     video.addEventListener("seeked", () => {
-      if (entry.disposed) return;
-      if (entry.pendingPausedSeek !== null && video.paused) {
-        const nextTarget = entry.pendingPausedSeek;
-        const useFast = entry.pendingPausedFast;
-        entry.pendingPausedSeek = null;
+      if (slot.disposed) return;
+      slot.frameCounter++;
+      if (slot.pendingPausedSeek !== null && video.paused) {
+        const nextTarget = slot.pendingPausedSeek;
+        const useFast = slot.pendingPausedFast;
+        slot.pendingPausedSeek = null;
         if (Math.abs(video.currentTime - nextTarget) > 0.025) {
           seekVideoElement(video, nextTarget, useFast);
+          return;
         }
+      }
+      if (video.paused) {
+        this.onFrameReadyCb?.();
       }
     });
 
-    // When metadata loads for a pre-warmed/cold clip, seek immediately to its entry point
+    video.addEventListener("loadeddata", markDecodedFrameReady);
+    video.addEventListener("canplay", markDecodedFrameReady);
+
     video.addEventListener("loadedmetadata", () => {
-      if (entry.disposed) return;
-      if (entry.preseekedTo !== null && !video.seeking) {
+      if (slot.disposed) return;
+      if (slot.preseekedTo !== null && !video.seeking) {
         const maxT =
           Number.isFinite(video.duration) && video.duration > 0
             ? Math.max(0, video.duration - 0.03)
-            : entry.preseekedTo;
-        const safe = Math.max(0, Math.min(maxT, entry.preseekedTo));
+            : slot.preseekedTo;
+        const safe = Math.max(0, Math.min(maxT, slot.preseekedTo));
         if (Math.abs(video.currentTime - safe) > 0.04) {
           seekVideoElement(video, safe, false);
         }
-        entry.hasInitialSeek = true;
+        slot.hasInitialSeek = true;
       }
     });
 
-    video.src = clip.src;
-    this.container.appendChild(video);
-    this.videoPool.set(clip.id, entry);
-    return entry;
+    video.src = src;
+    host.appendChild(video);
+    this.registerRvfc(slot);
+    this.videoSlots.set(slotId, slot);
+    return slot;
   }
 
-  private releaseVideoEntry(clipId: string): void {
-    const entry = this.videoPool.get(clipId);
-    if (!entry) return;
-    entry.disposed = true;
-    sharedAudioEngine.detachVideoElement(entry.el);
+  /**
+   * Acquires a warm `<video>` decoder slot by `src` (reusing an unclaimed slot
+   * across split cuts of the same file) or allocates a new slot when the same
+   * `src` is simultaneously active on multiple tracks.
+   */
+  private acquireVideoSlot(
+    clip: TimelineClip,
+    targetSourceTime: number,
+    claimedSlotIds: Set<string>,
+    now: number
+  ): VideoDecoderSlot | null {
+    if (!clip.src || !this.container) return null;
+
+    // 1. Exact clip match already assigned to an unclaimed slot
+    for (const slot of this.videoSlots.values()) {
+      if (
+        !claimedSlotIds.has(slot.slotId) &&
+        slot.src === clip.src &&
+        slot.assignedClipId === clip.id
+      ) {
+        claimedSlotIds.add(slot.slotId);
+        slot.lastUsedAt = now;
+        slot.assignedTrackId = clip.trackId;
+        return slot;
+      }
+    }
+
+    // 2. Unclaimed warm slot with matching `src` (prefer same track + closest media time)
+    let bestSlot: VideoDecoderSlot | null = null;
+    let bestScore = Number.POSITIVE_INFINITY;
+
+    for (const slot of this.videoSlots.values()) {
+      if (claimedSlotIds.has(slot.slotId) || slot.src !== clip.src) continue;
+      const timeDiff = Math.abs(slot.el.currentTime - targetSourceTime);
+      const trackPenalty = slot.assignedTrackId === clip.trackId ? 0 : 1000;
+      const playingBonus = !slot.el.paused && timeDiff < 0.2 ? -500 : 0;
+      const score = trackPenalty + playingBonus + timeDiff;
+      if (score < bestScore) {
+        bestScore = score;
+        bestSlot = slot;
+      }
+    }
+
+    if (bestSlot) {
+      claimedSlotIds.add(bestSlot.slotId);
+      bestSlot.lastUsedAt = now;
+      bestSlot.assignedClipId = clip.id;
+      bestSlot.assignedTrackId = clip.trackId;
+      // If media time is already aligned (contiguous split cut!), keep warm without forcing a seek
+      const timeDiff = Math.abs(bestSlot.el.currentTime - targetSourceTime);
+      bestSlot.hasInitialSeek = bestSlot.el.readyState >= 1 && timeDiff <= 0.1;
+      return bestSlot;
+    }
+
+    // 3. Allocate a new decoder slot for this `src`
+    const created = this.createVideoSlot(clip.src, clip.id, clip.trackId);
+    if (created) {
+      claimedSlotIds.add(created.slotId);
+      created.lastUsedAt = now;
+    }
+    return created;
+  }
+
+  private releaseVideoSlot(slotId: string): void {
+    const slot = this.videoSlots.get(slotId);
+    if (!slot) return;
+    slot.disposed = true;
+    if (
+      slot.rvfcHandle !== null &&
+      typeof slot.el.cancelVideoFrameCallback === "function"
+    ) {
+      try {
+        slot.el.cancelVideoFrameCallback(slot.rvfcHandle);
+      } catch {
+        // ignore
+      }
+      slot.rvfcHandle = null;
+    }
+    sharedAudioEngine.detachVideoElement(slot.el);
+    this.compositor?.deleteTexture(slot.slotId);
     try {
-      entry.el.pause();
-      entry.el.removeAttribute("src");
-      entry.el.removeAttribute("poster");
-      entry.el.load();
-      entry.el.remove();
+      slot.el.pause();
+      slot.el.removeAttribute("src");
+      slot.el.load();
+      slot.el.remove();
     } catch {
       // ignore
     }
-    this.videoPool.delete(clipId);
+    this.videoSlots.delete(slotId);
   }
 
-  private getOrCreateImageEntry(clip: TimelineClip): ImageLayerEntry | null {
-    if (!clip.src || !this.container) return null;
-    const existing = this.imagePool.get(clip.id);
-    if (existing && existing.src === clip.src) {
-      if (existing.el.parentElement !== this.container) {
-        this.container.appendChild(existing.el);
-      }
-      return existing;
-    }
-
+  private getOrCreateImageEntry(src: string, now: number): ImagePoolEntry | null {
+    if (!src) return null;
+    const existing = this.imagePool.get(src);
     if (existing) {
-      existing.el.remove();
-      this.imagePool.delete(clip.id);
+      existing.lastUsedAt = now;
+      return existing;
     }
 
     const img = document.createElement("img");
     img.crossOrigin = "anonymous";
     img.decoding = "async";
-    img.draggable = false;
-    img.alt = "";
-    img.style.position = "absolute";
-    img.style.inset = "0";
-    img.style.width = "100%";
-    img.style.height = "100%";
-    img.style.objectFit = "contain";
-    img.style.transformOrigin = "center center";
-    img.style.pointerEvents = "none";
-    img.style.willChange = "auto";
-    img.style.visibility = "hidden";
-    img.style.opacity = "0";
-    img.style.zIndex = "-1";
-    img.style.transform = "translate3d(0px, 0px, 0)";
-    img.style.filter = "none";
 
-    const entry: ImageLayerEntry = {
-      clipId: clip.id,
-      src: clip.src,
+    const entry: ImagePoolEntry = {
+      src,
+      slotKey: `img_${src}`,
       el: img,
       loaded: false,
-      lastTransform: "translate3d(0px, 0px, 0)",
-      lastOpacity: "0",
-      lastFilter: "none",
-      lastZIndex: "-1",
-      lastVisibility: "hidden",
-      lastWillChange: "auto",
-      isVisible: false,
+      dirty: true,
+      lastUsedAt: now,
     };
+
     img.onload = () => {
       entry.loaded = true;
+      entry.dirty = true;
+      this.forceRedraw = true;
+      this.onFrameReadyCb?.();
     };
-    img.src = clip.src;
-    this.container.appendChild(img);
-    this.imagePool.set(clip.id, entry);
+    img.src = src;
+    this.imagePool.set(src, entry);
     return entry;
-  }
-
-  private getOrCreateTextEntry(clip: TimelineClip): TextLayerEntry | null {
-    if (!this.container) return null;
-    const existing = this.textPool.get(clip.id);
-    if (existing) {
-      if (existing.outer.parentElement !== this.container) {
-        this.container.appendChild(existing.outer);
-      }
-      return existing;
-    }
-
-    const outer = document.createElement("div");
-    outer.style.position = "absolute";
-    outer.style.left = "50%";
-    outer.style.top = "50%";
-    outer.style.width = "0px";
-    outer.style.height = "0px";
-    outer.style.overflow = "visible";
-    outer.style.pointerEvents = "none";
-    outer.style.willChange = "auto";
-    outer.style.visibility = "hidden";
-    outer.style.opacity = "0";
-    outer.style.zIndex = "-1";
-
-    const inner = document.createElement("div");
-    inner.style.position = "absolute";
-    inner.style.left = "0";
-    inner.style.top = "0";
-    inner.style.whiteSpace = "pre";
-    inner.style.lineHeight = "1.24";
-    inner.style.pointerEvents = "none";
-
-    outer.appendChild(inner);
-    this.container.appendChild(outer);
-
-    const entry: TextLayerEntry = {
-      clipId: clip.id,
-      outer,
-      inner,
-      lastTransform: "",
-      lastOpacity: "0",
-      lastZIndex: "-1",
-      lastVisibility: "hidden",
-      lastWillChange: "auto",
-      lastStyleSig: "",
-      lastText: "",
-      isVisible: false,
-    };
-    this.textPool.set(clip.id, entry);
-    return entry;
-  }
-
-  private hideVideoEntry(entry: VideoLayerEntry, keepPromoted = false): void {
-    if (entry.isVisible || entry.lastOpacity !== "0") {
-      entry.el.style.opacity = "0";
-      entry.lastOpacity = "0";
-      entry.isVisible = false;
-    }
-    if (entry.lastZIndex !== "-1") {
-      entry.el.style.zIndex = "-1";
-      entry.lastZIndex = "-1";
-    }
-    const targetVis = keepPromoted ? "visible" : "hidden";
-    if (entry.lastVisibility !== targetVis) {
-      entry.el.style.visibility = targetVis;
-      entry.lastVisibility = targetVis;
-    }
-    const targetWC = keepPromoted ? "transform, opacity" : "auto";
-    if (entry.lastWillChange !== targetWC) {
-      entry.el.style.willChange = targetWC;
-      entry.lastWillChange = targetWC;
-    }
-  }
-
-  private hideImageEntry(entry: ImageLayerEntry): void {
-    if (entry.isVisible || entry.lastOpacity !== "0") {
-      entry.el.style.opacity = "0";
-      entry.lastOpacity = "0";
-      entry.isVisible = false;
-    }
-    if (entry.lastZIndex !== "-1") {
-      entry.el.style.zIndex = "-1";
-      entry.lastZIndex = "-1";
-    }
-    if (entry.lastVisibility !== "hidden") {
-      entry.el.style.visibility = "hidden";
-      entry.lastVisibility = "hidden";
-    }
-    if (entry.lastWillChange !== "auto") {
-      entry.el.style.willChange = "auto";
-      entry.lastWillChange = "auto";
-    }
-  }
-
-  private hideTextEntry(entry: TextLayerEntry): void {
-    if (entry.isVisible || entry.lastOpacity !== "0") {
-      entry.outer.style.opacity = "0";
-      entry.lastOpacity = "0";
-      entry.isVisible = false;
-    }
-    if (entry.lastZIndex !== "-1") {
-      entry.outer.style.zIndex = "-1";
-      entry.lastZIndex = "-1";
-    }
-    if (entry.lastVisibility !== "hidden") {
-      entry.outer.style.visibility = "hidden";
-      entry.lastVisibility = "hidden";
-    }
-    if (entry.lastWillChange !== "auto") {
-      entry.outer.style.willChange = "auto";
-      entry.lastWillChange = "auto";
-    }
   }
 
   /**
-   * Synchronizes all visible & lookahead media layers on the GPU stage for `playhead`.
+   * Synchronizes all visible & lookahead media layers on the GPU stage for `playhead`
+   * and composites the frame onto the single WebGL2 canvas when dirty.
    */
   public sync(
     tracks: Track[],
@@ -549,9 +540,11 @@ export class KromaStageEngine {
         masterVideoClockPos: null,
         masterVideoClipId: null,
         activeVideoElements,
+        renderedFrame: false,
       };
     }
 
+    const comp = this.ensureCompositor();
     const now = performance.now();
     const quality = options?.quality ?? 1;
     const renderScale = Math.max(0.25, Math.min(1, options?.renderScale ?? 1));
@@ -562,39 +555,49 @@ export class KromaStageEngine {
     const forceSeek = options?.forceSeek ?? false;
     const maxVideoPool = quality <= 0.25 ? 4 : quality <= 0.5 ? 6 : 8;
 
+    const projectW = Math.max(2, project.width || 1920);
+    const projectH = Math.max(2, project.height || 1080);
+    const renderW = Math.max(2, Math.round(projectW * renderScale));
+    const renderH = Math.max(2, Math.round(projectH * renderScale));
     const bgColor = project.backgroundColor || "#000000";
-    if (this.lastBgColor !== bgColor) {
-      this.container.style.backgroundColor = bgColor;
-      this.lastBgColor = bgColor;
+
+    const resized = comp.resize(renderW, renderH);
+    if (resized) {
+      this.forceRedraw = true;
     }
 
-    const existingVideoIds = this.scratchExistingVideoIds;
-    const activeVideoIds = this.scratchActiveVideoIds;
-    const keepVideoIds = this.scratchKeepVideoIds;
-    const existingImageIds = this.scratchExistingImageIds;
-    const activeImageIds = this.scratchActiveImageIds;
+    const existingVideoSrcs = this.scratchExistingVideoSrcs;
+    const keepVideoSrcs = this.scratchKeepVideoSrcs;
+    const existingImageSrcs = this.scratchExistingImageSrcs;
     const existingTextIds = this.scratchExistingTextIds;
-    const activeTextIds = this.scratchActiveTextIds;
+    const claimedSlotIds = this.scratchClaimedSlotIds;
     const upcomingVideoClips = this.scratchUpcomingVideos;
     const upcomingImageClips = this.scratchUpcomingImages;
+    const layers = this.scratchLayers;
+    const uploadedSlots = this.scratchUploadedSlots;
+    const uploadedImages = this.scratchUploadedImages;
+    const activeByTrack = this.scratchActiveByTrack;
 
-    existingVideoIds.clear();
-    activeVideoIds.clear();
-    keepVideoIds.clear();
-    existingImageIds.clear();
-    activeImageIds.clear();
+    existingVideoSrcs.clear();
+    keepVideoSrcs.clear();
+    existingImageSrcs.clear();
     existingTextIds.clear();
-    activeTextIds.clear();
+    claimedSlotIds.clear();
     upcomingVideoClips.length = 0;
     upcomingImageClips.length = 0;
+    layers.length = 0;
+    uploadedSlots.length = 0;
+    uploadedImages.length = 0;
+    activeByTrack.clear();
 
     let hasBufferingVideo = false;
     let activeVideoCount = 0;
     let masterVideoClockPos: number | null = null;
     let masterVideoClipId: string | null = null;
-    let layerOrder = 10;
+    let anyLayerNeedsUpload = false;
+    let sceneSig = `${renderW}x${renderH}|${projectW}x${projectH}|${bgColor}|${bypassEffects ? 1 : 0}`;
 
-    // Iterate tracks bottom-to-top (UI puts V2 above V1 -> reverse order gives V1 lower z-index)
+    // Iterate tracks bottom-to-top (UI puts V2 above V1 -> reverse order renders V1 first)
     for (let ti = tracks.length - 1; ti >= 0; ti--) {
       const track = tracks[ti];
       if (track.type !== "video") continue;
@@ -604,8 +607,8 @@ export class KromaStageEngine {
 
       for (let ci = 0; ci < items.length; ci++) {
         const clip = items[ci];
-        if (clip.kind === "video") existingVideoIds.add(clip.id);
-        else if (clip.kind === "image") existingImageIds.add(clip.id);
+        if (clip.kind === "video" && clip.src) existingVideoSrcs.add(clip.src);
+        else if (clip.kind === "image" && clip.src) existingImageSrcs.add(clip.src);
         else if (clip.kind === "text") existingTextIds.add(clip.id);
 
         if (track.isHidden) continue;
@@ -620,13 +623,13 @@ export class KromaStageEngine {
         const isRecentlyPlayed =
           clipEnd <= playhead && clipEnd >= playhead - KEEP_BEHIND_SEC;
 
-        if (clip.kind === "video" && (isActive || isInAheadWindow || isRecentlyPlayed)) {
-          keepVideoIds.add(clip.id);
+        if (clip.kind === "video" && clip.src && (isActive || isInAheadWindow || isRecentlyPlayed)) {
+          keepVideoSrcs.add(clip.src);
         }
 
         if (!isActive) {
           if (!isScrubbing && !isReverseShuttle) {
-            if (clip.kind === "video") {
+            if (clip.kind === "video" && clip.src) {
               if (isInAheadWindow) {
                 upcomingVideoClips.push(clip);
               } else if (
@@ -637,7 +640,7 @@ export class KromaStageEngine {
               ) {
                 nextUpcomingOnTrack = clip;
               }
-            } else if (clip.kind === "image" && isInAheadWindow) {
+            } else if (clip.kind === "image" && clip.src && isInAheadWindow) {
               upcomingImageClips.push(clip);
             }
           }
@@ -652,46 +655,48 @@ export class KromaStageEngine {
           clip.transition.fadeOut
         );
         const opacityNum = Math.max(0, Math.min(1, (clip.transform.opacity / 100) * fade));
-        const zStr = String(layerOrder++);
 
-        if (clip.kind === "video") {
-          activeVideoIds.add(clip.id);
+        if (clip.kind === "video" && clip.src) {
           activeVideoCount++;
-          const entry = this.getOrCreateVideoEntry(clip);
-          if (!entry) continue;
+          const rawSourceTime = clip.trimIn + localTime * clip.speed;
+          const slot = this.acquireVideoSlot(clip, rawSourceTime, claimedSlotIds, now);
+          if (!slot) continue;
 
-          const video = entry.el;
+          activeByTrack.set(track.id, {
+            src: clip.src,
+            endTimeline: clipEnd,
+            endSource: clip.trimIn + clip.duration * clip.speed,
+          });
+
+          const video = slot.el;
           activeVideoElements.set(clip.id, video);
 
-          const rawSourceTime = clip.trimIn + localTime * clip.speed;
           const targetSourceTime = clampSourceTime(video, clip, rawSourceTime);
           const effectiveRate = Math.max(0.25, Math.min(4, clip.speed * Math.abs(globalRate)));
 
           if (isPlaying && !isReverseShuttle) {
-            entry.pendingPausedSeek = null;
+            slot.pendingPausedSeek = null;
             const isMasterCandidate = masterVideoClipId === null;
             if (isMasterCandidate) {
               masterVideoClipId = clip.id;
             }
 
             // ONLY update playbackRate when user clip speed or J/K/L shuttle rate changed.
-            // NEVER micro-nudge playbackRate per frame — in macOS WKWebView/AVFoundation,
-            // changing playbackRate flushes the CoreAudio/AVPlayer pipeline and causes severe stutter!
-            if (Math.abs(entry.lastAppliedRate - effectiveRate) > 0.005) {
+            if (Math.abs(slot.lastAppliedRate - effectiveRate) > 0.005) {
               video.playbackRate = effectiveRate;
-              entry.lastAppliedRate = effectiveRate;
+              slot.lastAppliedRate = effectiveRate;
             }
 
             if (video.readyState < 2) {
               if (isMasterCandidate) {
                 hasBufferingVideo = true;
               }
-              entry.preseekedTo = targetSourceTime;
-              if (video.readyState >= 1 && !video.seeking && !entry.hasInitialSeek) {
+              slot.preseekedTo = targetSourceTime;
+              if (video.readyState >= 1 && !video.seeking && !slot.hasInitialSeek) {
                 if (Math.abs(video.currentTime - targetSourceTime) > 0.05) {
                   seekVideoElement(video, targetSourceTime, false);
                 }
-                entry.hasInitialSeek = true;
+                slot.hasInitialSeek = true;
               }
             } else if (video.seeking) {
               if (isMasterCandidate) {
@@ -702,16 +707,14 @@ export class KromaStageEngine {
               let didHardSeek = false;
 
               if (isMasterCandidate) {
-                // Master video owns the hardware playback clock during steady playback:
-                // only seek on explicit user jump/loop (`forceSeek`), initial entry, or >1s edit jump.
                 if (
                   forceSeek ||
-                  (!entry.hasInitialSeek && absDrift > 0.05) ||
-                  (absDrift > 1.0 && now - entry.lastHardSeekAt > SECONDARY_HARD_SEEK_COOLDOWN_MS)
+                  (!slot.hasInitialSeek && absDrift > 0.05) ||
+                  (absDrift > 1.0 && now - slot.lastHardSeekAt > SECONDARY_HARD_SEEK_COOLDOWN_MS)
                 ) {
                   seekVideoElement(video, targetSourceTime, false);
-                  entry.lastHardSeekAt = now;
-                  entry.hasInitialSeek = true;
+                  slot.lastHardSeekAt = now;
+                  slot.hasInitialSeek = true;
                   didHardSeek = true;
                 } else if (!video.paused && video.readyState >= 2) {
                   const mediaTimelinePos =
@@ -722,31 +725,28 @@ export class KromaStageEngine {
                   );
                 }
               } else {
-                // Secondary stacked video layers follow the master clock with wide hysteresis
-                // and zero playbackRate thrashing so they never enter hard-seek stutter loops.
                 if (
                   forceSeek ||
-                  (!entry.hasInitialSeek && absDrift > 0.05) ||
+                  (!slot.hasInitialSeek && absDrift > 0.05) ||
                   (absDrift > SECONDARY_DRIFT_THRESHOLD_SEC &&
-                    now - entry.lastHardSeekAt > SECONDARY_HARD_SEEK_COOLDOWN_MS)
+                    now - slot.lastHardSeekAt > SECONDARY_HARD_SEEK_COOLDOWN_MS)
                 ) {
                   seekVideoElement(video, targetSourceTime, false);
-                  entry.lastHardSeekAt = now;
-                  entry.hasInitialSeek = true;
+                  slot.lastHardSeekAt = now;
+                  slot.hasInitialSeek = true;
                   didHardSeek = true;
                 }
               }
 
-              entry.hasInitialSeek = true;
+              slot.hasInitialSeek = true;
 
-              // Never call play() while a hard seek is still in flight
-              if (!didHardSeek && video.paused && !entry.isPlayPending) {
-                entry.isPlayPending = true;
+              if (!didHardSeek && video.paused && !slot.isPlayPending) {
+                slot.isPlayPending = true;
                 video
                   .play()
                   .catch(() => {})
                   .finally(() => {
-                    entry.isPlayPending = false;
+                    slot.isPlayPending = false;
                   });
               }
             }
@@ -755,9 +755,9 @@ export class KromaStageEngine {
             if (!video.paused) {
               video.pause();
             }
-            if (Math.abs(entry.lastAppliedRate - effectiveRate) > 0.005) {
+            if (Math.abs(slot.lastAppliedRate - effectiveRate) > 0.005) {
               video.playbackRate = effectiveRate;
-              entry.lastAppliedRate = effectiveRate;
+              slot.lastAppliedRate = effectiveRate;
             }
 
             const useFast = isScrubbing || isReverseShuttle;
@@ -765,279 +765,239 @@ export class KromaStageEngine {
               const drift = Math.abs(video.currentTime - targetSourceTime);
               if (drift > 0.025 || forceSeek) {
                 if (video.seeking) {
-                  // Coalesce while a seek is already in flight — flushed on `seeked`
-                  entry.pendingPausedSeek = targetSourceTime;
-                  entry.pendingPausedFast = useFast;
+                  slot.pendingPausedSeek = targetSourceTime;
+                  slot.pendingPausedFast = useFast;
                 } else {
-                  entry.pendingPausedSeek = null;
+                  slot.pendingPausedSeek = null;
                   seekVideoElement(video, targetSourceTime, useFast);
                 }
               }
-              entry.hasInitialSeek = true;
+              slot.hasInitialSeek = true;
             } else {
-              entry.preseekedTo = targetSourceTime;
+              slot.preseekedTo = targetSourceTime;
             }
           }
 
-          // Dirty-checked GPU style updates
-          const tf = buildVisualTransform(clip, renderScale);
-          if (entry.lastTransform !== tf) {
-            video.style.transform = tf;
-            entry.lastTransform = tf;
+          if (opacityNum > 0.001 && video.readyState >= 2 && video.videoWidth > 0) {
+            const mediaTime = video.currentTime;
+            const needsUpload =
+              slot.frameCounter !== slot.lastUploadedFrameCounter ||
+              Math.abs(mediaTime - slot.lastUploadedMediaTime) > 0.0005;
+
+            if (needsUpload) {
+              anyLayerNeedsUpload = true;
+              uploadedSlots.push(slot);
+            }
+
+            layers.push({
+              kind: "video",
+              slotKey: slot.slotId,
+              source: video,
+              srcWidth: video.videoWidth,
+              srcHeight: video.videoHeight,
+              transform: clip.transform,
+              colorGrade: clip.colorGrade,
+              opacity: opacityNum,
+              bypassEffects,
+              quality,
+              needsUpload,
+            });
+
+            const tf = clip.transform;
+            const cg = clip.colorGrade;
+            sceneSig += `;V:${slot.slotId}:${tf.x},${tf.y},${tf.scale},${tf.rotation},${tf.flipH ? 1 : 0},${tf.flipV ? 1 : 0},${opacityNum.toFixed(4)}:${cg.brightness},${cg.contrast},${cg.saturate},${cg.hue},${cg.blur},${quality}`;
           }
-          const flt = buildCssFilter(clip.colorGrade, quality, renderScale, bypassEffects);
-          if (entry.lastFilter !== flt) {
-            video.style.filter = flt;
-            entry.lastFilter = flt;
-          }
-          const visible = opacityNum > 0.001;
-          const opStr = visible ? opacityNum.toFixed(3) : "0";
-          if (entry.lastOpacity !== opStr) {
-            video.style.opacity = opStr;
-            entry.lastOpacity = opStr;
-          }
-          if (entry.lastZIndex !== zStr) {
-            video.style.zIndex = zStr;
-            entry.lastZIndex = zStr;
-          }
-          const targetVis = visible ? "visible" : "hidden";
-          if (entry.lastVisibility !== targetVis) {
-            video.style.visibility = targetVis;
-            entry.lastVisibility = targetVis;
-          }
-          // Let WebKit/CoreAnimation composite <video> directly as a native AVPlayerLayer
-          // without forcing an extra CSS will-change raster backing store
-          if (entry.lastWillChange !== "auto") {
-            video.style.willChange = "auto";
-            entry.lastWillChange = "auto";
-          }
-          entry.isVisible = visible;
-        } else if (clip.kind === "image") {
-          activeImageIds.add(clip.id);
-          const entry = this.getOrCreateImageEntry(clip);
+        } else if (clip.kind === "image" && clip.src) {
+          const entry = this.getOrCreateImageEntry(clip.src, now);
           if (!entry) continue;
 
-          const tf = buildVisualTransform(clip, renderScale);
-          if (entry.lastTransform !== tf) {
-            entry.el.style.transform = tf;
-            entry.lastTransform = tf;
+          if (
+            opacityNum > 0.001 &&
+            entry.el.complete &&
+            entry.el.naturalWidth > 0
+          ) {
+            entry.loaded = true;
+            const needsUpload = entry.dirty;
+            if (needsUpload) {
+              anyLayerNeedsUpload = true;
+              uploadedImages.push(entry);
+            }
+
+            layers.push({
+              kind: "image",
+              slotKey: entry.slotKey,
+              source: entry.el,
+              srcWidth: entry.el.naturalWidth,
+              srcHeight: entry.el.naturalHeight,
+              transform: clip.transform,
+              colorGrade: clip.colorGrade,
+              opacity: opacityNum,
+              bypassEffects,
+              quality,
+              needsUpload,
+            });
+
+            const tf = clip.transform;
+            const cg = clip.colorGrade;
+            sceneSig += `;I:${entry.slotKey}:${tf.x},${tf.y},${tf.scale},${tf.rotation},${tf.flipH ? 1 : 0},${tf.flipV ? 1 : 0},${opacityNum.toFixed(4)}:${cg.brightness},${cg.contrast},${cg.saturate},${cg.hue},${cg.blur},${quality}`;
           }
-          const flt = buildCssFilter(clip.colorGrade, quality, renderScale, bypassEffects);
-          if (entry.lastFilter !== flt) {
-            entry.el.style.filter = flt;
-            entry.lastFilter = flt;
-          }
-          const visible = opacityNum > 0.001;
-          const opStr = visible ? opacityNum.toFixed(3) : "0";
-          if (entry.lastOpacity !== opStr) {
-            entry.el.style.opacity = opStr;
-            entry.lastOpacity = opStr;
-          }
-          if (entry.lastZIndex !== zStr) {
-            entry.el.style.zIndex = zStr;
-            entry.lastZIndex = zStr;
-          }
-          const targetVis = visible ? "visible" : "hidden";
-          if (entry.lastVisibility !== targetVis) {
-            entry.el.style.visibility = targetVis;
-            entry.lastVisibility = targetVis;
-          }
-          const targetWC = visible ? "transform, opacity" : "auto";
-          if (entry.lastWillChange !== targetWC) {
-            entry.el.style.willChange = targetWC;
-            entry.lastWillChange = targetWC;
-          }
-          entry.isVisible = visible;
         } else if (clip.kind === "text" && clip.textStyle) {
-          activeTextIds.add(clip.id);
-          const entry = this.getOrCreateTextEntry(clip);
-          if (!entry) continue;
-
           const style = clip.textStyle;
-          const { x, y, scale, rotation, flipH, flipV } = clip.transform;
-          const tx = Math.round(x * renderScale * 100) / 100;
-          const ty = Math.round(y * renderScale * 100) / 100;
-          const sx = (scale / 100) * (flipH ? -1 : 1);
-          const sy = (scale / 100) * (flipV ? -1 : 1);
-          const outerTf = `translate3d(${tx}px, ${ty}px, 0) rotate(${rotation}deg) scale(${sx}, ${sy})`;
-          if (entry.lastTransform !== outerTf) {
-            entry.outer.style.transform = outerTf;
-            entry.lastTransform = outerTf;
-          }
+          if (opacityNum > 0.001 && style.text.trim().length > 0) {
+            layers.push({
+              kind: "text",
+              slotKey: clip.id,
+              textStyle: style,
+              transform: clip.transform,
+              opacity: opacityNum,
+              quality,
+            });
 
-          const visible = opacityNum > 0.001 && style.text.trim().length > 0;
-          const opStr = visible ? opacityNum.toFixed(3) : "0";
-          if (entry.lastOpacity !== opStr) {
-            entry.outer.style.opacity = opStr;
-            entry.lastOpacity = opStr;
-          }
-          if (entry.lastZIndex !== zStr) {
-            entry.outer.style.zIndex = zStr;
-            entry.lastZIndex = zStr;
-          }
-          const targetVis = visible ? "visible" : "hidden";
-          if (entry.lastVisibility !== targetVis) {
-            entry.outer.style.visibility = targetVis;
-            entry.lastVisibility = targetVis;
-          }
-          const targetWC = visible ? "transform, opacity" : "auto";
-          if (entry.lastWillChange !== targetWC) {
-            entry.outer.style.willChange = targetWC;
-            entry.lastWillChange = targetWC;
-          }
-          entry.isVisible = visible;
-
-          if (entry.lastText !== style.text) {
-            entry.inner.textContent = style.text;
-            entry.lastText = style.text;
-          }
-
-          const useShadow = style.shadow && quality > 0.25;
-          const scaledFontSize = style.fontSize * renderScale;
-          const styleSig = `${style.fontFamily}|${scaledFontSize.toFixed(2)}|${style.fontWeight}|${style.color}|${style.backgroundColor}|${style.backgroundOpacity}|${style.align}|${useShadow}`;
-          if (entry.lastStyleSig !== styleSig) {
-            entry.lastStyleSig = styleSig;
-            const inner = entry.inner;
-            inner.style.fontFamily = style.fontFamily;
-            inner.style.fontSize = `${scaledFontSize}px`;
-            inner.style.fontWeight = style.fontWeight;
-            inner.style.color = style.color;
-            inner.style.textAlign = style.align;
-
-            const anchorX =
-              style.align === "left" ? "0%" : style.align === "right" ? "-100%" : "-50%";
-            inner.style.transform = `translate(${anchorX}, -50%)`;
-
-            if (style.backgroundOpacity > 0) {
-              const padX = scaledFontSize * 0.45;
-              const padY = scaledFontSize * 0.25;
-              inner.style.padding = `${padY}px ${padX}px`;
-              inner.style.borderRadius = `${Math.min(24 * renderScale, scaledFontSize * 0.25)}px`;
-              inner.style.backgroundColor = hexToRgba(
-                style.backgroundColor,
-                style.backgroundOpacity
-              );
-            } else {
-              inner.style.padding = "0px";
-              inner.style.borderRadius = "0px";
-              inner.style.backgroundColor = "transparent";
-            }
-
-            if (useShadow) {
-              const blurPx = Math.max(2, scaledFontSize * 0.14);
-              const offY = Math.max(1, scaledFontSize * 0.05);
-              inner.style.textShadow = `0px ${offY}px ${blurPx}px rgba(0, 0, 0, 0.72)`;
-            } else {
-              inner.style.textShadow = "none";
-            }
+            const tf = clip.transform;
+            sceneSig += `;T:${clip.id}:${tf.x},${tf.y},${tf.scale},${tf.rotation},${tf.flipH ? 1 : 0},${tf.flipV ? 1 : 0},${opacityNum.toFixed(4)}:${style.text}|${style.fontFamily}|${style.fontSize}|${style.fontWeight}|${style.color}|${style.backgroundColor}|${style.backgroundOpacity}|${style.align}|${style.shadow ? 1 : 0}|${quality}`;
           }
         }
       }
 
-      // Include the single closest next clip on this track during playback so cuts are 0ms
-      if (nextUpcomingOnTrack) {
-        keepVideoIds.add(nextUpcomingOnTrack.id);
+      if (nextUpcomingOnTrack && nextUpcomingOnTrack.src) {
+        keepVideoSrcs.add(nextUpcomingOnTrack.src);
         upcomingVideoClips.push(nextUpcomingOnTrack);
       }
     }
 
-    // Pre-warm upcoming video clips (closest first, capped tightly to avoid VideoToolbox exhaustion)
+    // Composite onto the single WebGL2 canvas ONLY when scene or media frames changed
+    let renderedFrame = false;
+    if (this.forceRedraw || anyLayerNeedsUpload || sceneSig !== this.lastRenderedSceneSig) {
+      comp.render(projectW, projectH, bgColor, layers);
+      this.lastRenderedSceneSig = sceneSig;
+      this.forceRedraw = false;
+      renderedFrame = true;
+
+      for (let i = 0; i < uploadedSlots.length; i++) {
+        const s = uploadedSlots[i];
+        s.lastUploadedFrameCounter = s.frameCounter;
+        s.lastUploadedMediaTime = s.el.currentTime;
+      }
+      for (let i = 0; i < uploadedImages.length; i++) {
+        uploadedImages[i].dirty = false;
+      }
+    }
+
+    // Pre-warm upcoming video clips (skipping contiguous split cuts that will reuse the active slot!)
     if (!isScrubbing && !isReverseShuttle && upcomingVideoClips.length > 0) {
       if (upcomingVideoClips.length > 1) {
         upcomingVideoClips.sort((a, b) => a.start - b.start);
       }
       const prewarmBudget = Math.max(maxVideoPool, activeVideoCount + 2);
       let prewarmed = 0;
+
       for (let i = 0; i < upcomingVideoClips.length; i++) {
         const clip = upcomingVideoClips[i];
+        if (!clip.src) continue;
         if (prewarmed >= 3) break;
-        if (this.videoPool.size >= prewarmBudget && !this.videoPool.has(clip.id)) {
-          break;
+
+        // If this upcoming clip is a contiguous split cut of the currently active clip on the
+        // same track, DO NOT allocate a second decoder — it will seamlessly inherit the warm slot!
+        const activeOnTrack = activeByTrack.get(clip.trackId);
+        if (
+          activeOnTrack &&
+          activeOnTrack.src === clip.src &&
+          Math.abs(clip.start - activeOnTrack.endTimeline) < 0.06 &&
+          Math.abs(clip.trimIn - activeOnTrack.endSource) < 0.12
+        ) {
+          continue;
         }
-        const entry = this.getOrCreateVideoEntry(clip);
-        if (!entry) continue;
+
+        // Check if an unclaimed slot for this `src` already exists
+        let slot: VideoDecoderSlot | null = null;
+        for (const s of this.videoSlots.values()) {
+          if (!claimedSlotIds.has(s.slotId) && s.src === clip.src) {
+            slot = s;
+            break;
+          }
+        }
+
+        if (!slot) {
+          if (this.videoSlots.size >= prewarmBudget) break;
+          slot = this.createVideoSlot(clip.src, clip.id, clip.trackId);
+        }
+        if (!slot) continue;
+
+        claimedSlotIds.add(slot.slotId);
+        slot.assignedClipId = clip.id;
+        slot.assignedTrackId = clip.trackId;
+        slot.lastUsedAt = now;
         prewarmed++;
 
-        // Keep pre-warmed videos cleanly hidden with will-change: auto (zero CALayer churn)
-        this.hideVideoEntry(entry, false);
-        activeVideoElements.set(clip.id, entry.el);
+        activeVideoElements.set(clip.id, slot.el);
 
-        const video = entry.el;
+        const video = slot.el;
         if (!video.paused) video.pause();
 
         const targetTrim = clampSourceTime(video, clip, clip.trimIn);
-        entry.preseekedTo = targetTrim;
+        slot.preseekedTo = targetTrim;
         if (
           video.readyState >= 1 &&
           !video.seeking &&
           Math.abs(video.currentTime - targetTrim) > 0.05
         ) {
           seekVideoElement(video, targetTrim, false);
-          entry.hasInitialSeek = true;
+          slot.hasInitialSeek = true;
         }
       }
     }
 
-    // Pre-warm upcoming image clips so image cuts don't decode lazily on transition frame
+    // Pre-warm upcoming image clips so image cuts don't decode lazily
     if (!isScrubbing && upcomingImageClips.length > 0) {
       for (let i = 0; i < upcomingImageClips.length; i++) {
-        const entry = this.getOrCreateImageEntry(upcomingImageClips[i]);
-        if (entry) this.hideImageEntry(entry);
-      }
-    }
-
-    // Hide & pause inactive videos, evict deleted or distant clips
-    for (const [id, entry] of this.videoPool.entries()) {
-      if (!existingVideoIds.has(id) || (!activeVideoIds.has(id) && !keepVideoIds.has(id))) {
-        this.releaseVideoEntry(id);
-      } else if (!activeVideoIds.has(id)) {
-        if (!entry.el.paused) {
-          entry.el.pause();
-        }
-        // Keep GPU layer hidden unless already promoted above as imminent upcoming
-        if (!activeVideoElements.has(id)) {
-          this.hideVideoEntry(entry, false);
+        const src = upcomingImageClips[i].src;
+        if (src) {
+          this.getOrCreateImageEntry(src, now);
         }
       }
     }
 
-    // Hard LRU cap on inactive video decoders
-    if (this.videoPool.size > maxVideoPool) {
+    // Pause unclaimed slots & evict deleted or distant sources
+    for (const [slotId, slot] of this.videoSlots.entries()) {
+      if (claimedSlotIds.has(slotId)) continue;
+
+      if (!existingVideoSrcs.has(slot.src) || !keepVideoSrcs.has(slot.src)) {
+        this.releaseVideoSlot(slotId);
+      } else {
+        if (!slot.el.paused) {
+          slot.el.pause();
+        }
+      }
+    }
+
+    // Hard LRU cap on unclaimed video decoders
+    if (this.videoSlots.size > maxVideoPool) {
       const inactive = this.scratchInactiveEvict;
       inactive.length = 0;
-      for (const pair of this.videoPool.entries()) {
-        if (!activeVideoIds.has(pair[0])) {
-          inactive.push(pair);
+      for (const slot of this.videoSlots.values()) {
+        if (!claimedSlotIds.has(slot.slotId)) {
+          inactive.push(slot);
         }
       }
-      inactive.sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
-      let excess = this.videoPool.size - maxVideoPool;
+      inactive.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+      let excess = this.videoSlots.size - maxVideoPool;
       for (let i = 0; i < inactive.length && excess > 0; i++) {
-        this.releaseVideoEntry(inactive[i][0]);
+        this.releaseVideoSlot(inactive[i].slotId);
         excess--;
       }
       inactive.length = 0;
     }
 
-    // Hide inactive images & evict removed ones
-    for (const [id, entry] of this.imagePool.entries()) {
-      if (!existingImageIds.has(id)) {
-        entry.el.remove();
-        this.imagePool.delete(id);
-      } else if (!activeImageIds.has(id)) {
-        this.hideImageEntry(entry);
+    // Evict removed image sources & their GPU textures
+    for (const [src, entry] of this.imagePool.entries()) {
+      if (!existingImageSrcs.has(src)) {
+        comp.deleteTexture(entry.slotKey);
+        this.imagePool.delete(src);
       }
     }
 
-    // Hide inactive text layers & evict removed ones
-    for (const [id, entry] of this.textPool.entries()) {
-      if (!existingTextIds.has(id)) {
-        entry.outer.remove();
-        this.textPool.delete(id);
-      } else if (!activeTextIds.has(id)) {
-        this.hideTextEntry(entry);
-      }
-    }
+    // Prune deleted text clip raster caches & textures
+    comp.pruneUnusedTextCaches(existingTextIds);
 
     return {
       hasBufferingVideo,
@@ -1045,12 +1005,13 @@ export class KromaStageEngine {
       masterVideoClockPos,
       masterVideoClipId,
       activeVideoElements,
+      renderedFrame,
     };
   }
 
   /**
    * Captures a full-resolution PNG data URL directly from the currently loaded
-   * stage media elements without opening any extra decoders.
+   * pooled stage media elements without opening any extra decoders.
    */
   public captureSnapshot(
     tracks: Track[],
@@ -1082,23 +1043,23 @@ export class KromaStageEngine {
         const opacity = Math.max(0, Math.min(1, (clip.transform.opacity / 100) * fade));
         if (opacity <= 0.001) continue;
 
-        if (clip.kind === "video") {
-          const entry = this.videoPool.get(clip.id);
-          if (entry && entry.el.readyState >= 2 && entry.el.videoWidth > 0) {
+        if (clip.kind === "video" && clip.src) {
+          const slot = this.findSnapshotVideoSlot(clip);
+          if (slot && slot.el.readyState >= 2 && slot.el.videoWidth > 0) {
             this.drawSnapshotVisual(
               ctx,
               project.width,
               project.height,
-              entry.el,
-              entry.el.videoWidth,
-              entry.el.videoHeight,
+              slot.el,
+              slot.el.videoWidth,
+              slot.el.videoHeight,
               clip,
               opacity,
               bypassEffects
             );
           }
-        } else if (clip.kind === "image") {
-          const entry = this.imagePool.get(clip.id);
+        } else if (clip.kind === "image" && clip.src) {
+          const entry = this.imagePool.get(clip.src);
           if (entry && entry.el.complete && entry.el.naturalWidth > 0) {
             this.drawSnapshotVisual(
               ctx,
@@ -1121,6 +1082,20 @@ export class KromaStageEngine {
     return canvas.toDataURL("image/png");
   }
 
+  private findSnapshotVideoSlot(clip: TimelineClip): VideoDecoderSlot | null {
+    for (const slot of this.videoSlots.values()) {
+      if (slot.assignedClipId === clip.id && slot.el.readyState >= 2) {
+        return slot;
+      }
+    }
+    for (const slot of this.videoSlots.values()) {
+      if (slot.src === clip.src && slot.el.readyState >= 2) {
+        return slot;
+      }
+    }
+    return null;
+  }
+
   private drawSnapshotVisual(
     ctx: CanvasRenderingContext2D,
     canvasW: number,
@@ -1141,7 +1116,7 @@ export class KromaStageEngine {
 
     ctx.save();
     ctx.globalAlpha = opacity;
-    const flt = buildCssFilter(clip.colorGrade, 1, 1, bypassEffects);
+    const flt = buildSnapshotCssFilter(clip.colorGrade, bypassEffects);
     if (flt !== "none") ctx.filter = flt;
     ctx.translate(canvasW / 2 + x, canvasH / 2 + y);
     if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
@@ -1205,26 +1180,30 @@ export class KromaStageEngine {
   }
 
   public pauseAll(): void {
-    for (const entry of this.videoPool.values()) {
-      if (!entry.el.paused) {
-        entry.el.pause();
+    for (const slot of this.videoSlots.values()) {
+      if (!slot.el.paused) {
+        slot.el.pause();
       }
     }
   }
 
   public dispose(): void {
-    for (const id of Array.from(this.videoPool.keys())) {
-      this.releaseVideoEntry(id);
-    }
-    for (const entry of this.imagePool.values()) {
-      entry.el.remove();
-    }
-    for (const entry of this.textPool.values()) {
-      entry.outer.remove();
+    for (const slotId of Array.from(this.videoSlots.keys())) {
+      this.releaseVideoSlot(slotId);
     }
     this.imagePool.clear();
-    this.textPool.clear();
+    if (this.compositor) {
+      this.compositor.dispose();
+      this.compositor = null;
+    }
+    if (this.decoderHost) {
+      this.decoderHost.remove();
+      this.decoderHost = null;
+    }
     this.container = null;
+    this.lastRenderedSceneSig = "";
+    this.forceRedraw = true;
+    this.onFrameReadyCb = null;
   }
 }
 
