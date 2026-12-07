@@ -18,7 +18,7 @@ import {
   VolumeX,
   Zap,
 } from "lucide-react";
-import { getSequenceDuration, useEditorStore } from "../../../stores/useEditorStore";
+import { useEditorStore } from "../../../stores/useEditorStore";
 import { sharedAudioEngine } from "../../../engine/audioEngine";
 import { sharedStageEngine } from "../../../engine/stageEngine";
 import { getLivePlayhead, subscribePlayhead } from "../../../engine/playbackClock";
@@ -149,7 +149,7 @@ interface ProgramMonitorProps {
 
 export function ProgramMonitor({ simplified = false }: ProgramMonitorProps) {
   // Primitive / fine-grained selectors only — never subscribe to full `tracks` reference!
-  const totalDuration = useEditorStore((s) => getSequenceDuration(s.tracks));
+  const totalDuration = useEditorStore((s) => s.sequenceDuration);
   const project = useEditorStore((s) => s.project);
   const lowResProxyMode = useEditorStore((s) => s.lowResProxyMode);
   const previewQuality = useEditorStore((s) => s.previewQuality);

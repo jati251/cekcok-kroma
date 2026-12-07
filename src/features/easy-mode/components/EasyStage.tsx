@@ -9,7 +9,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { getSequenceDuration, useEditorStore } from "../../../stores/useEditorStore";
+import { useEditorStore } from "../../../stores/useEditorStore";
 import { sharedAudioEngine } from "../../../engine/audioEngine";
 import {
   getLivePlayhead,
@@ -55,7 +55,7 @@ interface EasyStageProps {
  */
 export function EasyStage({ onOpenTemplates }: EasyStageProps) {
   const project = useEditorStore((s) => s.project);
-  const totalDuration = useEditorStore((s) => getSequenceDuration(s.tracks));
+  const totalDuration = useEditorStore((s) => s.sequenceDuration);
   const lowResProxyMode = useEditorStore((s) => s.lowResProxyMode);
   const previewQuality = useEditorStore((s) => s.previewQuality);
   const setPreviewQuality = useEditorStore((s) => s.setPreviewQuality);

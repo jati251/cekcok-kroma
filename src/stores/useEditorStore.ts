@@ -362,6 +362,7 @@ export interface EditorStore {
 
   // Tracks & Clips
   tracks: Track[];
+  sequenceDuration: number;
   addTrack: (type: "video" | "audio") => void;
   removeTrack: (trackId: string) => void;
   toggleTrackLock: (trackId: string) => void;
@@ -528,7 +529,38 @@ function clampFinite(val: number, min: number, max: number, fallback: number): n
   return Math.min(max, Math.max(min, val));
 }
 
-export const useEditorStore = create<EditorStore>((set, get) => ({
+export const useEditorStore = create<EditorStore>((rawSet, get) => {
+  // Wrapper around Zustand `set` that automatically keeps `sequenceDuration` in sync
+  // whenever `tracks` is updated, without callers needing to remember.
+  const set: typeof rawSet = (partial, replace) => {
+    if (typeof partial === "function") {
+      const wrapped = (state: EditorStore) => {
+        const res = partial(state);
+        if (res && typeof res === "object" && "tracks" in res && Array.isArray(res.tracks)) {
+          return { ...res, sequenceDuration: getSequenceDuration(res.tracks) };
+        }
+        return res;
+      };
+      if (replace) {
+        rawSet(wrapped as (state: EditorStore) => EditorStore, true);
+      } else {
+        rawSet(wrapped, false);
+      }
+      return;
+    }
+
+    const next =
+      partial && typeof partial === "object" && "tracks" in partial && Array.isArray(partial.tracks)
+        ? { ...partial, sequenceDuration: getSequenceDuration(partial.tracks) }
+        : partial;
+    if (replace) {
+      rawSet(next as EditorStore, true);
+    } else {
+      rawSet(next, false);
+    }
+  };
+
+  return {
   project: { ...DEFAULT_PROJECT },
   setProject: (patch) => {
     get().pushHistory();
@@ -630,6 +662,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     })),
 
   tracks: cloneTracks(DEFAULT_TRACKS),
+  sequenceDuration: getSequenceDuration(DEFAULT_TRACKS),
 
   addTrack: (type) => {
     get().pushHistory();
@@ -2366,4 +2399,5 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       return false;
     }
   },
-}));
+  };
+});

@@ -22,18 +22,11 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { getSequenceDuration, useEditorStore } from "../../../stores/useEditorStore";
-import {
-  formatDurationCompact,
-  formatRulerLabel,
-  formatTimecode,
-} from "../../../utils/timecode";
-import {
-  calculateEdgeSnap,
-  calculateSnapPosition,
-  computeRulerStep,
-} from "../utils/snapHelper";
+import { useEditorStore } from "../../../stores/useEditorStore";
+import { formatDurationCompact, formatTimecode } from "../../../utils/timecode";
+import { calculateEdgeSnap, calculateSnapPosition } from "../utils/snapHelper";
 import { TimelineClip } from "./TimelineClip";
+import { TimelineRulerCanvas } from "./TimelineRulerCanvas";
 import {
   TimelineClip as ClipModel,
   Tool,
@@ -52,6 +45,14 @@ import { KromaTooltip } from "../../../components/KromaTooltip";
 const TRACK_HEADER_WIDTH = 132;
 const DRAG_DEADZONE_PX = 4;
 const MIN_CLIP_DURATION = 0.1;
+const VIRTUAL_OVERSCAN_PX = 250;
+const SCROLL_UPDATE_THRESHOLD_PX = 60;
+
+const SPEED_OPTIONS = [0.5, 1, 1.5, 2] as const;
+
+const CTX_ITEM_CLS =
+  "w-full flex items-center justify-between gap-4 px-2 py-1 rounded-[4px] outline-none cursor-pointer text-left hover:bg-[var(--accent)] hover:text-white transition-colors";
+const CTX_SEP_CLS = "h-[1px] bg-[var(--panel-border)] my-1";
 
 const TOOLS: Array<{ id: Tool; icon: typeof MousePointer2; label: string; shortcut: string }> = [
   { id: "selection", icon: MousePointer2, label: "Select Tool", shortcut: "V" },
@@ -180,31 +181,6 @@ function TimelinePlayhead({
   );
 }
 
-interface DragPreviewState {
-  clipId: string;
-  linkedClipId?: string;
-  originTrackId: string;
-  targetTrackId: string;
-  previewStart: number;
-  linkedPreviewStart?: number;
-  duration: number;
-  clipName: string;
-  clipKind: ClipModel["kind"];
-  deltaSec: number;
-}
-
-interface TrimPreviewState {
-  clipId: string;
-  linkedClipId?: string;
-  edge: "left" | "right";
-  start: number;
-  duration: number;
-  trimIn: number;
-  linkedStart?: number;
-  linkedDuration?: number;
-  linkedTrimIn?: number;
-}
-
 interface DropPreviewState {
   trackId: string;
   start: number;
@@ -213,8 +189,15 @@ interface DropPreviewState {
   kind: "video" | "audio" | "image";
 }
 
+interface ContextMenuState {
+  clipId: string;
+  x: number;
+  y: number;
+}
+
 export function Timeline() {
   const tracks = useEditorStore((s) => s.tracks);
+  const seqDuration = useEditorStore((s) => s.sequenceDuration);
   const project = useEditorStore((s) => s.project);
   const zoomLevel = useEditorStore((s) => s.zoomLevel);
   const setZoomLevel = useEditorStore((s) => s.setZoomLevel);
@@ -255,15 +238,24 @@ export function Timeline() {
   const showToast = useEditorStore((s) => s.showToast);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const tracksContainerRef = useRef<HTMLDivElement>(null);
+  const snapGuideRef = useRef<HTMLDivElement>(null);
+  const razorLineRef = useRef<HTMLDivElement>(null);
+  const hudRef = useRef<HTMLDivElement>(null);
+  const crossTrackGhostRef = useRef<HTMLDivElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
 
-  const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null);
-  const [razorHoverTime, setRazorHoverTime] = useState<number | null>(null);
+  // Horizontal viewport window for clip virtualization (updated via passive scroll + ResizeObserver)
+  const [viewportWindow, setViewportWindow] = useState<{
+    scrollLeft: number;
+    clientWidth: number;
+  }>({ scrollLeft: 0, clientWidth: 1600 });
+
   const [hoverTrackId, setHoverTrackId] = useState<string | null>(null);
-  const [dragPreview, setDragPreview] = useState<DragPreviewState | null>(null);
-  const [trimPreview, setTrimPreview] = useState<TrimPreviewState | null>(null);
   const [dropPreview, setDropPreview] = useState<DropPreviewState | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
-  // Mutable refs for gesture tracking (zero listener churn during pointermove!)
+  // Mutable refs for gesture tracking (zero React re-renders during pointermove!)
   const scrubActiveRef = useRef(false);
   const scrubLastTimeRef = useRef(0);
 
@@ -276,6 +268,9 @@ export function Timeline() {
     hasMoved: boolean;
     latestStart: number;
     latestTrackId: string;
+    primaryEl: HTMLElement | null;
+    linkedEl: HTMLElement | null;
+    highlightedLaneEl: HTMLElement | null;
   } | null>(null);
 
   const trimSessionRef = useRef<{
@@ -291,6 +286,10 @@ export function Timeline() {
     latestStart: number;
     latestDuration: number;
     latestTrimIn: number;
+    primaryEl: HTMLElement | null;
+    primaryDurEl: HTMLElement | null;
+    linkedEl: HTMLElement | null;
+    linkedDurEl: HTMLElement | null;
   } | null>(null);
 
   const panSessionRef = useRef<{
@@ -298,36 +297,151 @@ export function Timeline() {
     startScrollLeft: number;
   } | null>(null);
 
+  // Direct DOM overlay helpers (0 React re-renders during drag/trim/razor)
+  const setSnapGuideDom = useCallback((timeSec: number | null, zoom: number) => {
+    const el = snapGuideRef.current;
+    if (!el) return;
+    if (timeSec === null) {
+      el.style.display = "none";
+      return;
+    }
+    el.style.display = "block";
+    el.style.transform = `translate3d(${TRACK_HEADER_WIDTH + timeSec * zoom}px, 0, 0)`;
+  }, []);
+
+  const setRazorLineDom = useCallback((timeSec: number | null, zoom: number) => {
+    const el = razorLineRef.current;
+    if (!el) return;
+    if (timeSec === null) {
+      el.style.display = "none";
+      return;
+    }
+    el.style.display = "block";
+    el.style.transform = `translate3d(${TRACK_HEADER_WIDTH + timeSec * zoom}px, 0, 0)`;
+  }, []);
+
+  const setHudDom = useCallback((xPx: number, label: string) => {
+    const el = hudRef.current;
+    if (!el) return;
+    el.style.display = "block";
+    el.style.transform = `translate3d(${xPx}px, 4px, 0)`;
+    el.textContent = label;
+  }, []);
+
+  const hideHudDom = useCallback(() => {
+    const el = hudRef.current;
+    if (el) el.style.display = "none";
+  }, []);
+
+  const hideCrossTrackGhostDom = useCallback(() => {
+    const el = crossTrackGhostRef.current;
+    if (el) el.style.display = "none";
+  }, []);
+
+  // Track horizontal viewport window via passive scroll listener + ResizeObserver (rAF-throttled)
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+
+    let rafId: number | null = null;
+
+    const commitWindow = () => {
+      rafId = null;
+      const nextScroll = scroller.scrollLeft;
+      const nextWidth = scroller.clientWidth;
+      setViewportWindow((prev) => {
+        const scrollDelta = Math.abs(nextScroll - prev.scrollLeft);
+        const widthDelta = Math.abs(nextWidth - prev.clientWidth);
+        const snappedToZero = nextScroll === 0 && prev.scrollLeft !== 0;
+        if (
+          scrollDelta < SCROLL_UPDATE_THRESHOLD_PX &&
+          widthDelta < 20 &&
+          !snappedToZero
+        ) {
+          return prev;
+        }
+        return { scrollLeft: nextScroll, clientWidth: nextWidth };
+      });
+    };
+
+    const scheduleUpdate = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(commitWindow);
+    };
+
+    // Initial measurement
+    setViewportWindow({
+      scrollLeft: scroller.scrollLeft,
+      clientWidth: scroller.clientWidth || 1600,
+    });
+
+    scroller.addEventListener("scroll", scheduleUpdate, { passive: true });
+    const ro = new ResizeObserver(scheduleUpdate);
+    ro.observe(scroller);
+
+    return () => {
+      scroller.removeEventListener("scroll", scheduleUpdate);
+      ro.disconnect();
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, []);
+
+  // Dismiss shared context menu on outside click, Escape, scroll, or window resize
+  useEffect(() => {
+    if (!contextMenu) return;
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (contextMenuRef.current && contextMenuRef.current.contains(e.target as Node)) {
+        return;
+      }
+      setContextMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setContextMenu(null);
+    };
+    const onDismiss = () => setContextMenu(null);
+
+    const scroller = scrollRef.current;
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onDismiss);
+    scroller?.addEventListener("scroll", onDismiss, { passive: true });
+
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onDismiss);
+      scroller?.removeEventListener("scroll", onDismiss);
+    };
+  }, [contextMenu]);
+
   const selectedSet = useMemo(() => {
     const s = new Set(selectedClipIds);
     if (selectedClipId) s.add(selectedClipId);
     return s;
   }, [selectedClipIds, selectedClipId]);
 
-  const seqDuration = useMemo(() => getSequenceDuration(tracks), [tracks]);
+  // Live lookup of the clip currently targeted by the shared context menu
+  const contextMenuClip = useMemo<ClipModel | null>(() => {
+    if (!contextMenu) return null;
+    for (const t of tracks) {
+      const found = t.items.find((c) => c.id === contextMenu.clipId);
+      if (found) return found;
+    }
+    return null;
+  }, [contextMenu, tracks]);
+
   const timelineDuration = Math.max(60, seqDuration + 30);
   const contentWidthPx = Math.max(1100, Math.ceil(timelineDuration * zoomLevel));
 
-  // Adaptive major & minor ticks so labels never overlap at any zoom level
-  const { major: majorStep, minor: minorStep } = useMemo(
-    () => computeRulerStep(zoomLevel),
-    [zoomLevel]
+  // Visible time range for horizontal clip virtualization (with overscan buffer on both sides)
+  const laneViewportWidth = Math.max(300, viewportWindow.clientWidth - TRACK_HEADER_WIDTH);
+  const visibleStartSec = Math.max(
+    0,
+    (viewportWindow.scrollLeft - VIRTUAL_OVERSCAN_PX) / zoomLevel
   );
-
-  const rulerTicks = useMemo(() => {
-    const majors: number[] = [];
-    const minors: number[] = [];
-    const subCount = Math.max(1, Math.round(majorStep / minorStep));
-    for (let t = 0; t <= timelineDuration + 0.0001; t += majorStep) {
-      const majorT = Math.round(t * 1000) / 1000;
-      majors.push(majorT);
-      for (let i = 1; i < subCount; i++) {
-        const mt = Math.round((majorT + i * minorStep) * 1000) / 1000;
-        if (mt <= timelineDuration) minors.push(mt);
-      }
-    }
-    return { majors, minors };
-  }, [timelineDuration, majorStep, minorStep]);
+  const visibleEndSec =
+    (viewportWindow.scrollLeft + laneViewportWidth + VIRTUAL_OVERSCAN_PX) / zoomLevel;
 
   const clientXToTime = useCallback((clientX: number, zoom?: number): number => {
     const el = scrollRef.current;
@@ -371,7 +485,12 @@ export function Timeline() {
       setZoomLevel(nextZoom);
       requestAnimationFrame(() => {
         if (scrollRef.current) {
-          scrollRef.current.scrollLeft = Math.max(0, timeAtAnchor * nextZoom - anchorOffsetPx);
+          const nextScroll = Math.max(0, timeAtAnchor * nextZoom - anchorOffsetPx);
+          scrollRef.current.scrollLeft = nextScroll;
+          setViewportWindow({
+            scrollLeft: nextScroll,
+            clientWidth: scrollRef.current.clientWidth || 1600,
+          });
         }
       });
     },
@@ -381,10 +500,11 @@ export function Timeline() {
   const handleFitZoom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const curSeqDur = getSequenceDuration(useEditorStore.getState().tracks);
+    const curSeqDur = useEditorStore.getState().sequenceDuration;
     const usableW = Math.max(300, el.clientWidth - TRACK_HEADER_WIDTH - 40);
     setZoomLevel(usableW / Math.max(5, curSeqDur));
     el.scrollLeft = 0;
+    setViewportWindow({ scrollLeft: 0, clientWidth: el.clientWidth || 1600 });
   }, [setZoomLevel]);
 
   // Listen for keyboard shortcut Fit-to-View event (Shift+Z / \)
@@ -438,9 +558,29 @@ export function Timeline() {
     if (!dragPayload) {
       setDropPreview(null);
       setHoverTrackId(null);
-      setSnapGuideTime(null);
+      setSnapGuideDom(null, useEditorStore.getState().zoomLevel);
     }
-  }, [dragPayload]);
+  }, [dragPayload, setSnapGuideDom]);
+
+  // Hide razor hover line when switching away from razor tool
+  useEffect(() => {
+    if (activeTool !== "razor") {
+      setRazorLineDom(null, useEditorStore.getState().zoomLevel);
+    }
+  }, [activeTool, setRazorLineDom]);
+
+  // Single shared context menu handler (stable reference keeps TimelineClip React.memo intact!)
+  const handleClipContextMenu = useCallback((e: React.MouseEvent, clip: ClipModel) => {
+    const st = useEditorStore.getState();
+    if (!st.selectedClipIds.includes(clip.id)) {
+      st.setSelectedClipId(clip.id);
+    }
+    const menuW = 216;
+    const menuH = 290;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH));
+    setContextMenu({ clipId: clip.id, x, y });
+  }, []);
 
   // Zero-churn ruler scrubbing (updates playbackClock directly; commits Zustand once on pointerup)
   const startRulerScrub = useCallback(
@@ -518,7 +658,7 @@ export function Timeline() {
     window.addEventListener("blur", onUp);
   }, []);
 
-  // Stable callback for TimelineClip pointerDown (keeps React.memo intact!)
+  // Zero-re-render clip drag (direct DOM transforms during pointermove; single Zustand commit on pointerup)
   const handleClipPointerDown = useCallback(
     (e: React.PointerEvent, clip: ClipModel, trackId: string) => {
       const st = useEditorStore.getState();
@@ -564,6 +704,13 @@ export function Timeline() {
         }
       }
 
+      const container = tracksContainerRef.current;
+      const primaryEl =
+        container?.querySelector<HTMLElement>(`[data-clip-id="${clip.id}"]`) ?? null;
+      const linkedEl = linkedClip
+        ? container?.querySelector<HTMLElement>(`[data-clip-id="${linkedClip.id}"]`) ?? null
+        : null;
+
       dragSessionRef.current = {
         clip,
         linkedClip,
@@ -573,6 +720,9 @@ export function Timeline() {
         hasMoved: false,
         latestStart: clip.start,
         latestTrackId: trackId,
+        primaryEl,
+        linkedEl,
+        highlightedLaneEl: null,
       };
 
       const onMove = (ev: PointerEvent) => {
@@ -643,28 +793,104 @@ export function Timeline() {
         sess.latestStart = finalStart;
         sess.latestTrackId = targetTrackId;
 
-        setSnapGuideTime(guide);
-        setDragPreview({
-          clipId: sess.clip.id,
-          linkedClipId: sess.linkedClip?.id,
-          originTrackId: sess.originTrackId,
-          targetTrackId,
-          previewStart: finalStart,
-          linkedPreviewStart: sess.linkedClip
-            ? Math.max(0, sess.linkedClip.start + actualDelta)
-            : undefined,
-          duration: sess.clip.duration,
-          clipName: sess.clip.name,
-          clipKind: sess.clip.kind,
-          deltaSec: actualDelta,
-        });
+        const isCrossTrack = targetTrackId !== sess.originTrackId;
+
+        // Update primary clip DOM element directly
+        if (sess.primaryEl) {
+          if (isCrossTrack) {
+            sess.primaryEl.style.transform = `translate3d(${sess.clip.start * curZoom}px, 0, 0)`;
+            sess.primaryEl.style.opacity = "0.25";
+            sess.primaryEl.style.zIndex = "";
+          } else {
+            sess.primaryEl.style.transform = `translate3d(${finalStart * curZoom}px, 0, 0)`;
+            sess.primaryEl.style.opacity = "0.9";
+            sess.primaryEl.style.zIndex = "30";
+          }
+        }
+
+        // Update linked clip DOM element directly
+        if (sess.linkedEl && sess.linkedClip) {
+          const linkedStart = Math.max(0, sess.linkedClip.start + actualDelta);
+          sess.linkedEl.style.transform = `translate3d(${linkedStart * curZoom}px, 0, 0)`;
+          sess.linkedEl.style.opacity = "0.9";
+          sess.linkedEl.style.zIndex = "30";
+        }
+
+        // Update cross-track landing ghost & target lane highlight directly
+        if (sess.highlightedLaneEl) {
+          sess.highlightedLaneEl.removeAttribute("data-cross-target");
+          sess.highlightedLaneEl = null;
+        }
+        if (isCrossTrack && tracksContainerRef.current && crossTrackGhostRef.current) {
+          const targetRow = tracksContainerRef.current.querySelector<HTMLElement>(
+            `[data-track-id="${targetTrackId}"]`
+          );
+          if (targetRow) {
+            const lane = targetRow.querySelector<HTMLElement>("[data-track-lane]");
+            if (lane) {
+              lane.setAttribute("data-cross-target", "true");
+              sess.highlightedLaneEl = lane;
+            }
+            const ghost = crossTrackGhostRef.current;
+            ghost.style.display = "flex";
+            ghost.style.transform = `translate3d(${TRACK_HEADER_WIDTH + finalStart * curZoom}px, ${
+              targetRow.offsetTop + 3
+            }px, 0)`;
+            ghost.style.width = `${Math.max(12, sess.clip.duration * curZoom)}px`;
+            ghost.style.height = `${Math.max(12, targetRow.offsetHeight - 6)}px`;
+            ghost.textContent = sess.clip.name;
+          }
+        } else {
+          hideCrossTrackGhostDom();
+        }
+
+        // Update snap guide line & HUD pill directly
+        setSnapGuideDom(guide, curZoom);
+        const sign = actualDelta >= 0 ? "+" : "-";
+        setHudDom(
+          TRACK_HEADER_WIDTH + finalStart * curZoom,
+          `${formatTimecode(finalStart, cur.project.fps)} (${sign}${formatDurationCompact(
+            Math.abs(actualDelta)
+          )})`
+        );
       };
 
       const onUp = () => {
         const sess = dragSessionRef.current;
         dragSessionRef.current = null;
-        setDragPreview(null);
-        setSnapGuideTime(null);
+        const curZoom = useEditorStore.getState().zoomLevel;
+
+        setSnapGuideDom(null, curZoom);
+        hideHudDom();
+        hideCrossTrackGhostDom();
+
+        if (sess) {
+          if (sess.highlightedLaneEl) {
+            sess.highlightedLaneEl.removeAttribute("data-cross-target");
+          }
+          const willCommit =
+            sess.hasMoved &&
+            (Math.abs(sess.latestStart - sess.clip.start) >= 0.0001 ||
+              sess.latestTrackId !== sess.originTrackId);
+
+          if (sess.primaryEl) {
+            sess.primaryEl.style.opacity = "";
+            sess.primaryEl.style.zIndex = "";
+            if (!willCommit) {
+              sess.primaryEl.style.transform = `translate3d(${sess.clip.start * curZoom}px, 0, 0)`;
+            }
+          }
+          if (sess.linkedEl && sess.linkedClip) {
+            sess.linkedEl.style.opacity = "";
+            sess.linkedEl.style.zIndex = "";
+            if (!willCommit) {
+              sess.linkedEl.style.transform = `translate3d(${
+                sess.linkedClip.start * curZoom
+              }px, 0, 0)`;
+            }
+          }
+        }
+
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         window.removeEventListener("pointercancel", onUp);
@@ -680,10 +906,20 @@ export function Timeline() {
       window.addEventListener("pointercancel", onUp);
       window.addEventListener("blur", onUp);
     },
-    [clientXToTime, moveClip, setSelectedClipId, splitClipAt, toggleClipSelection]
+    [
+      clientXToTime,
+      hideCrossTrackGhostDom,
+      hideHudDom,
+      moveClip,
+      setHudDom,
+      setSelectedClipId,
+      setSnapGuideDom,
+      splitClipAt,
+      toggleClipSelection,
+    ]
   );
 
-  // Stable callback for TimelineClip trim handles (zero store mutations mid-drag!)
+  // Zero-re-render clip trim (direct DOM transforms/widths during pointermove; single Zustand commit on pointerup)
   const handleClipTrimStart = useCallback(
     (e: React.PointerEvent, clip: ClipModel, trackId: string, edge: "left" | "right") => {
       const st = useEditorStore.getState();
@@ -704,6 +940,17 @@ export function Timeline() {
         }
       }
 
+      const container = tracksContainerRef.current;
+      const primaryEl =
+        container?.querySelector<HTMLElement>(`[data-clip-id="${clip.id}"]`) ?? null;
+      const primaryDurEl =
+        primaryEl?.querySelector<HTMLElement>("[data-clip-duration]") ?? null;
+      const linkedEl = linkedClip
+        ? container?.querySelector<HTMLElement>(`[data-clip-id="${linkedClip.id}"]`) ?? null
+        : null;
+      const linkedDurEl =
+        linkedEl?.querySelector<HTMLElement>("[data-clip-duration]") ?? null;
+
       trimSessionRef.current = {
         clip,
         linkedClip,
@@ -717,6 +964,10 @@ export function Timeline() {
         latestStart: clip.start,
         latestDuration: clip.duration,
         latestTrimIn: clip.trimIn,
+        primaryEl,
+        primaryDurEl,
+        linkedEl,
+        linkedDurEl,
       };
 
       const onMove = (ev: PointerEvent) => {
@@ -746,7 +997,10 @@ export function Timeline() {
             : Math.max(MIN_CLIP_DURATION, (c.sourceDuration - initialTrimIn) / speed);
           const minEnd = initialStart + MIN_CLIP_DURATION;
           const maxEnd = initialStart + maxDur;
-          const rawEnd = Math.max(minEnd, Math.min(maxEnd, initialStart + initialDuration + deltaSec));
+          const rawEnd = Math.max(
+            minEnd,
+            Math.min(maxEnd, initialStart + initialDuration + deltaSec)
+          );
 
           let snappedEnd = rawEnd;
           if (cur.isSnapping && !ev.altKey) {
@@ -805,31 +1059,88 @@ export function Timeline() {
 
         const dStart = nextStart - initialStart;
         const dDur = nextDuration - initialDuration;
-        const dTrim = nextTrimIn - initialTrimIn;
 
-        setSnapGuideTime(guide);
-        setTrimPreview({
-          clipId: c.id,
-          linkedClipId: lc?.id,
-          edge: ed,
-          start: nextStart,
-          duration: nextDuration,
-          trimIn: nextTrimIn,
-          linkedStart: lc ? Math.max(0, lc.start + dStart) : undefined,
-          linkedDuration: lc ? Math.max(MIN_CLIP_DURATION, lc.duration + dDur) : undefined,
-          linkedTrimIn: lc
-            ? isInfiniteKind(lc.kind)
-              ? 0
-              : Math.max(0, lc.trimIn + dTrim)
-            : undefined,
-        });
+        // Update primary clip DOM directly
+        if (sess.primaryEl) {
+          sess.primaryEl.style.transform = `translate3d(${nextStart * curZoom}px, 0, 0)`;
+          sess.primaryEl.style.width = `${Math.max(12, nextDuration * curZoom)}px`;
+          sess.primaryEl.style.opacity = "0.9";
+          sess.primaryEl.style.zIndex = "30";
+        }
+        if (sess.primaryDurEl) {
+          sess.primaryDurEl.textContent = formatDurationCompact(nextDuration);
+        }
+
+        // Update linked clip DOM symmetrically
+        if (sess.linkedEl && lc) {
+          const linkedStart = Math.max(0, lc.start + dStart);
+          const linkedDur = Math.max(MIN_CLIP_DURATION, lc.duration + dDur);
+          sess.linkedEl.style.transform = `translate3d(${linkedStart * curZoom}px, 0, 0)`;
+          sess.linkedEl.style.width = `${Math.max(12, linkedDur * curZoom)}px`;
+          sess.linkedEl.style.opacity = "0.9";
+          sess.linkedEl.style.zIndex = "30";
+          if (sess.linkedDurEl) {
+            sess.linkedDurEl.textContent = formatDurationCompact(linkedDur);
+          }
+        }
+
+        // Update snap guide line & HUD pill directly
+        setSnapGuideDom(guide, curZoom);
+        const edgeTime = ed === "left" ? nextStart : nextStart + nextDuration;
+        setHudDom(
+          TRACK_HEADER_WIDTH + edgeTime * curZoom,
+          `Dur ${formatDurationCompact(nextDuration)} · ${
+            ed === "left" ? "In" : "Out"
+          } ${formatTimecode(edgeTime, cur.project.fps)}`
+        );
       };
 
       const onUp = () => {
         const sess = trimSessionRef.current;
         trimSessionRef.current = null;
-        setTrimPreview(null);
-        setSnapGuideTime(null);
+        const curZoom = useEditorStore.getState().zoomLevel;
+
+        setSnapGuideDom(null, curZoom);
+        hideHudDom();
+
+        if (sess) {
+          const willCommit =
+            sess.hasChanged &&
+            (Math.abs(sess.latestStart - sess.initialStart) >= 0.0001 ||
+              Math.abs(sess.latestDuration - sess.initialDuration) >= 0.0001 ||
+              Math.abs(sess.latestTrimIn - sess.initialTrimIn) >= 0.0001);
+
+          if (sess.primaryEl) {
+            sess.primaryEl.style.opacity = "";
+            sess.primaryEl.style.zIndex = "";
+            if (!willCommit) {
+              sess.primaryEl.style.transform = `translate3d(${
+                sess.initialStart * curZoom
+              }px, 0, 0)`;
+              sess.primaryEl.style.width = `${Math.max(12, sess.initialDuration * curZoom)}px`;
+              if (sess.primaryDurEl) {
+                sess.primaryDurEl.textContent = formatDurationCompact(sess.initialDuration);
+              }
+            }
+          }
+          if (sess.linkedEl && sess.linkedClip) {
+            sess.linkedEl.style.opacity = "";
+            sess.linkedEl.style.zIndex = "";
+            if (!willCommit) {
+              sess.linkedEl.style.transform = `translate3d(${
+                sess.linkedClip.start * curZoom
+              }px, 0, 0)`;
+              sess.linkedEl.style.width = `${Math.max(
+                12,
+                sess.linkedClip.duration * curZoom
+              )}px`;
+              if (sess.linkedDurEl) {
+                sess.linkedDurEl.textContent = formatDurationCompact(sess.linkedClip.duration);
+              }
+            }
+          }
+        }
+
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         window.removeEventListener("pointercancel", onUp);
@@ -852,7 +1163,7 @@ export function Timeline() {
       window.addEventListener("pointercancel", onUp);
       window.addEventListener("blur", onUp);
     },
-    [setSelectedClipId, trimClip]
+    [hideHudDom, setHudDom, setSelectedClipId, setSnapGuideDom, trimClip]
   );
 
   // Media Bin Drag hover + drop onto Timeline
@@ -884,7 +1195,7 @@ export function Timeline() {
       }
 
       setHoverTrackId(targetTrack.id);
-      setSnapGuideTime(guide);
+      setSnapGuideDom(guide, st.zoomLevel);
       setDropPreview({
         trackId: targetTrack.id,
         start: dropTime,
@@ -893,7 +1204,7 @@ export function Timeline() {
         kind: payload.asset.kind,
       });
     },
-    [clientXToTime, resolveTargetTrackForAsset]
+    [clientXToTime, resolveTargetTrackForAsset, setSnapGuideDom]
   );
 
   const handleTrackPointerUp = useCallback(
@@ -901,6 +1212,7 @@ export function Timeline() {
       const payload = useEditorStore.getState().dragPayload;
       if (!payload) return;
 
+      const st = useEditorStore.getState();
       const targetTrack = resolveTargetTrackForAsset(track.id, payload.asset.kind);
       if (!targetTrack) {
         showToast(`All ${payload.asset.kind === "audio" ? "audio" : "video"} tracks are locked`);
@@ -908,11 +1220,10 @@ export function Timeline() {
         setDragCursor(null);
         setHoverTrackId(null);
         setDropPreview(null);
-        setSnapGuideTime(null);
+        setSnapGuideDom(null, st.zoomLevel);
         return;
       }
 
-      const st = useEditorStore.getState();
       let dropTime = clientXToTime(e.clientX, st.zoomLevel);
       if (st.isSnapping && !e.altKey) {
         const snap = calculateSnapPosition({
@@ -932,7 +1243,7 @@ export function Timeline() {
       setDragCursor(null);
       setHoverTrackId(null);
       setDropPreview(null);
-      setSnapGuideTime(null);
+      setSnapGuideDom(null, st.zoomLevel);
     },
     [
       clientXToTime,
@@ -940,6 +1251,7 @@ export function Timeline() {
       resolveTargetTrackForAsset,
       setDragCursor,
       setDragPayload,
+      setSnapGuideDom,
       showToast,
     ]
   );
@@ -962,32 +1274,6 @@ export function Timeline() {
       showToast(`Dropped ${loaded.length} clip(s) to ${track.name}`);
     }
   };
-
-  // Compute active HUD readout for drag or trim
-  const activeHud = useMemo(() => {
-    if (dragPreview) {
-      const sign = dragPreview.deltaSec >= 0 ? "+" : "-";
-      return {
-        xPx: TRACK_HEADER_WIDTH + dragPreview.previewStart * zoomLevel,
-        label: `${formatTimecode(dragPreview.previewStart, project.fps)} (${sign}${formatDurationCompact(
-          Math.abs(dragPreview.deltaSec)
-        )})`,
-      };
-    }
-    if (trimPreview) {
-      const edgeTime =
-        trimPreview.edge === "left"
-          ? trimPreview.start
-          : trimPreview.start + trimPreview.duration;
-      return {
-        xPx: TRACK_HEADER_WIDTH + edgeTime * zoomLevel,
-        label: `Dur ${formatDurationCompact(trimPreview.duration)} · ${
-          trimPreview.edge === "left" ? "In" : "Out"
-        } ${formatTimecode(edgeTime, project.fps)}`,
-      };
-    }
-    return null;
-  }, [dragPreview, trimPreview, zoomLevel, project.fps]);
 
   return (
     <div className="flex-1 flex flex-col h-full overflow-hidden min-w-0 bg-[var(--panel-bg)]">
@@ -1027,10 +1313,18 @@ export function Timeline() {
             })}
           </div>
 
-          <span role="separator" aria-orientation="vertical" className="h-3.5 w-[1px] bg-[var(--panel-border)] shrink-0" />
+          <span
+            role="separator"
+            aria-orientation="vertical"
+            className="h-3.5 w-[1px] bg-[var(--panel-border)] shrink-0"
+          />
 
           {/* Fast Cut & Ripple Trim Strip */}
-          <div role="group" aria-label="Fast clip actions" className="flex items-center gap-0.5 shrink-0">
+          <div
+            role="group"
+            aria-label="Fast clip actions"
+            className="flex items-center gap-0.5 shrink-0"
+          >
             <KromaTooltip label="Split at Playhead" shortcut="⌘B / ⌘K">
               <button
                 type="button"
@@ -1092,10 +1386,18 @@ export function Timeline() {
             </KromaTooltip>
           </div>
 
-          <span role="separator" aria-orientation="vertical" className="h-3.5 w-[1px] bg-[var(--panel-border)] shrink-0" />
+          <span
+            role="separator"
+            aria-orientation="vertical"
+            className="h-3.5 w-[1px] bg-[var(--panel-border)] shrink-0"
+          />
 
           {/* Snap / Link / Track Add */}
-          <div role="group" aria-label="Timeline options" className="flex items-center gap-0.5 shrink-0">
+          <div
+            role="group"
+            aria-label="Timeline options"
+            className="flex items-center gap-0.5 shrink-0"
+          >
             <KromaTooltip label="Magnetic Snapping" shortcut="S">
               <button
                 type="button"
@@ -1214,70 +1516,30 @@ export function Timeline() {
           style={{ width: `${TRACK_HEADER_WIDTH + contentWidthPx}px` }}
           className="relative min-h-full"
         >
-          {/* Sticky Time Ruler */}
+          {/* Sticky HiDPI Canvas Time Ruler */}
           <div className="sticky top-0 z-30 flex h-[24px] bg-[var(--panel-header)] border-b border-[var(--panel-border)]">
             <TimelineRulerTimecode fps={project.fps} />
-
-            <div
-              className="flex-1 relative cursor-pointer select-none overflow-hidden"
+            <TimelineRulerCanvas
+              scrollRef={scrollRef}
+              zoomLevel={zoomLevel}
+              timelineDuration={timelineDuration}
+              contentWidthPx={contentWidthPx}
+              inPoint={inPoint}
+              outPoint={outPoint}
+              trackHeaderWidth={TRACK_HEADER_WIDTH}
               onPointerDown={startRulerScrub}
-            >
-              {/* In/Out Range Highlight */}
-              {inPoint !== null && outPoint !== null && outPoint > inPoint && (
-                <div
-                  className="absolute top-0 bottom-0 bg-[var(--accent-soft)] border-x border-[var(--accent)] pointer-events-none"
-                  style={{
-                    left: `${inPoint * zoomLevel}px`,
-                    width: `${(outPoint - inPoint) * zoomLevel}px`,
-                  }}
-                />
-              )}
-              {inPoint !== null && (
-                <div
-                  style={{ left: `${inPoint * zoomLevel}px` }}
-                  className="absolute top-0 bottom-0 w-[2px] bg-[var(--accent)] pointer-events-none"
-                />
-              )}
-              {outPoint !== null && (
-                <div
-                  style={{ left: `${outPoint * zoomLevel}px` }}
-                  className="absolute top-0 bottom-0 w-[2px] bg-[var(--accent)] pointer-events-none"
-                />
-              )}
-
-              {/* Minor Sub-Ticks */}
-              {rulerTicks.minors.map((t) => (
-                <div
-                  key={`m-${t}`}
-                  style={{ left: `${t * zoomLevel}px` }}
-                  className="absolute bottom-0 h-[4px] w-[1px] bg-white/10 pointer-events-none"
-                />
-              ))}
-
-              {/* Major Ticks + Adaptive Non-Overlapping Labels */}
-              {rulerTicks.majors.map((t) => (
-                <div
-                  key={`M-${t}`}
-                  style={{ left: `${t * zoomLevel}px` }}
-                  className="absolute top-0 bottom-0 flex flex-col justify-between pointer-events-none"
-                >
-                  <span className="text-[9px] font-mono tabular-nums text-zinc-500 pl-1 pt-[2px] leading-none whitespace-nowrap">
-                    {formatRulerLabel(t, majorStep)}
-                  </span>
-                  <div className="h-[7px] w-[1px] bg-white/20" />
-                </div>
-              ))}
-            </div>
+            />
           </div>
 
           {/* Tracks */}
           <div
+            ref={tracksContainerRef}
             className="relative"
             onPointerLeave={() => {
               if (dragPayload) {
                 setDropPreview(null);
                 setHoverTrackId(null);
-                setSnapGuideTime(null);
+                setSnapGuideDom(null, useEditorStore.getState().zoomLevel);
               }
             }}
           >
@@ -1287,10 +1549,6 @@ export function Timeline() {
               const heightKey: TrackHeight = track.height ?? "normal";
               const trackHeightPx = TRACK_HEIGHT_PX[heightKey];
               const isCompact = heightKey === "compact";
-              const isCrossTrackTarget =
-                dragPreview &&
-                dragPreview.targetTrackId === track.id &&
-                dragPreview.originTrackId !== track.id;
               const isDropTarget = dropPreview && dropPreview.trackId === track.id;
 
               return (
@@ -1354,7 +1612,9 @@ export function Timeline() {
                           <button
                             type="button"
                             onClick={() => toggleTrackMute(track.id)}
-                            aria-label={track.isMuted ? `Unmute ${track.name}` : `Mute ${track.name}`}
+                            aria-label={
+                              track.isMuted ? `Unmute ${track.name}` : `Mute ${track.name}`
+                            }
                             title={track.isMuted ? "Unmute Track" : "Mute Track"}
                             className={`w-[18px] h-[18px] rounded-[3px] flex items-center justify-center cursor-pointer transition-colors ${
                               track.isMuted
@@ -1404,12 +1664,13 @@ export function Timeline() {
 
                   {/* Track Lane */}
                   <div
+                    data-track-lane
                     onPointerEnter={(e) => {
                       if (dragPayload) updateMediaDropPreview(e, track);
                     }}
                     onPointerLeave={() => {
                       if (!dragPayload) setHoverTrackId(null);
-                      setRazorHoverTime(null);
+                      setRazorLineDom(null, useEditorStore.getState().zoomLevel);
                     }}
                     onPointerMove={(e) => {
                       if (dragPayload) {
@@ -1417,9 +1678,8 @@ export function Timeline() {
                         return;
                       }
                       if (activeTool === "razor") {
-                        setRazorHoverTime(clientXToTime(e.clientX));
-                      } else if (razorHoverTime !== null) {
-                        setRazorHoverTime(null);
+                        const curZoom = useEditorStore.getState().zoomLevel;
+                        setRazorLineDom(clientXToTime(e.clientX, curZoom), curZoom);
                       }
                     }}
                     onPointerUp={(e) => handleTrackPointerUp(e, track)}
@@ -1434,45 +1694,26 @@ export function Timeline() {
                         setSelectedClipId(null);
                       }
                     }}
-                    className={`flex-1 relative transition-colors ${
+                    className={`flex-1 relative transition-colors data-[cross-target=true]:bg-[var(--accent-soft)] ${
                       track.isLocked
                         ? "bg-[#090a0d] opacity-60"
-                        : isHovered || isCrossTrackTarget
+                        : isHovered
                         ? "bg-[var(--accent-soft)]"
                         : isVideo
                         ? "bg-[#0d0f14]"
                         : "bg-[#0b1011]"
                     }`}
                   >
+                    {/* Horizontally Virtualized Clips (with overscan + selected/linked pinning) */}
                     {track.items.map((clip) => {
-                      const isDraggingMain = dragPreview?.clipId === clip.id;
-                      const isDraggingLinked = dragPreview?.linkedClipId === clip.id;
-                      const isHiddenByCrossTrackDrag = Boolean(
-                        isDraggingMain &&
-                          dragPreview &&
-                          dragPreview.targetTrackId !== dragPreview.originTrackId
-                      );
+                      const clipEnd = clip.start + clip.duration;
+                      const isVisible =
+                        clipEnd >= visibleStartSec && clip.start <= visibleEndSec;
+                      const isPinned =
+                        selectedSet.has(clip.id) ||
+                        (clip.linkedClipId !== undefined && selectedSet.has(clip.linkedClipId));
 
-                      const isTrimMain = trimPreview?.clipId === clip.id;
-                      const isTrimLinked = trimPreview?.linkedClipId === clip.id;
-
-                      let previewStart: number | undefined;
-                      let previewDuration: number | undefined;
-                      let previewTrimIn: number | undefined;
-
-                      if (isDraggingMain && dragPreview && !isHiddenByCrossTrackDrag) {
-                        previewStart = dragPreview.previewStart;
-                      } else if (isDraggingLinked && dragPreview) {
-                        previewStart = dragPreview.linkedPreviewStart;
-                      } else if (isTrimMain && trimPreview) {
-                        previewStart = trimPreview.start;
-                        previewDuration = trimPreview.duration;
-                        previewTrimIn = trimPreview.trimIn;
-                      } else if (isTrimLinked && trimPreview) {
-                        previewStart = trimPreview.linkedStart;
-                        previewDuration = trimPreview.linkedDuration;
-                        previewTrimIn = trimPreview.linkedTrimIn;
-                      }
+                      if (!isVisible && !isPinned) return null;
 
                       return (
                         <TimelineClip
@@ -1484,31 +1725,13 @@ export function Timeline() {
                           zoomLevel={zoomLevel}
                           isSelected={selectedSet.has(clip.id)}
                           isPrimarySelected={selectedClipId === clip.id}
-                          isDragging={isDraggingMain || isDraggingLinked}
-                          isTrimming={isTrimMain || isTrimLinked}
-                          isHiddenByCrossTrackDrag={isHiddenByCrossTrackDrag}
-                          previewStart={previewStart}
-                          previewDuration={previewDuration}
-                          previewTrimIn={previewTrimIn}
                           activeTool={activeTool}
                           onClipPointerDown={handleClipPointerDown}
                           onClipTrimStart={handleClipTrimStart}
+                          onClipContextMenu={handleClipContextMenu}
                         />
                       );
                     })}
-
-                    {/* Cross-Track Move Landing Ghost */}
-                    {isCrossTrackTarget && dragPreview && (
-                      <div
-                        style={{
-                          transform: `translate3d(${dragPreview.previewStart * zoomLevel}px, 0, 0)`,
-                          width: `${Math.max(12, dragPreview.duration * zoomLevel)}px`,
-                        }}
-                        className="absolute left-0 top-[3px] bottom-[3px] rounded-[4px] border border-white/80 bg-[var(--accent)]/30 pointer-events-none z-30 flex items-center px-1.5 text-[9.5px] font-medium text-white truncate"
-                      >
-                        {dragPreview.clipName}
-                      </div>
-                    )}
 
                     {/* Media Bin Drop Landing Ghost */}
                     {isDropTarget && dropPreview && (
@@ -1530,37 +1753,179 @@ export function Timeline() {
               );
             })}
 
-            {/* Crisp Snap Guide Line */}
-            {snapGuideTime !== null && (
-              <div
-                style={{ transform: `translate3d(${TRACK_HEADER_WIDTH + snapGuideTime * zoomLevel}px, 0, 0)` }}
-                className="absolute top-0 bottom-0 left-0 w-[1.5px] bg-amber-400 pointer-events-none z-30 will-change-transform"
-              />
-            )}
+            {/* Zero-Re-render Cross-Track Move Landing Ghost */}
+            <div
+              ref={crossTrackGhostRef}
+              style={{ display: "none" }}
+              className="absolute left-0 top-0 rounded-[4px] border border-white/80 bg-[var(--accent)]/30 pointer-events-none z-30 items-center px-1.5 text-[9.5px] font-medium text-white truncate will-change-transform"
+            />
 
-            {/* Razor Blade Hover Cut Line */}
-            {activeTool === "razor" && razorHoverTime !== null && (
-              <div
-                style={{ transform: `translate3d(${TRACK_HEADER_WIDTH + razorHoverTime * zoomLevel}px, 0, 0)` }}
-                className="absolute top-0 bottom-0 left-0 w-[1.5px] bg-rose-500 pointer-events-none z-30 will-change-transform"
-              />
-            )}
+            {/* Zero-Re-render Crisp Snap Guide Line */}
+            <div
+              ref={snapGuideRef}
+              style={{ display: "none" }}
+              className="absolute top-0 bottom-0 left-0 w-[1.5px] bg-amber-400 pointer-events-none z-30 will-change-transform"
+            />
 
-            {/* Live Drag / Trim Timecode HUD Pill */}
-            {activeHud && (
-              <div
-                style={{ transform: `translate3d(${activeHud.xPx}px, 4px, 0)` }}
-                className="absolute top-0 left-0 z-50 pointer-events-none px-1.5 py-0.5 rounded-[4px] bg-black/90 border border-white/20 text-[9.5px] font-mono tabular-nums text-white whitespace-nowrap shadow-md"
-              >
-                {activeHud.label}
-              </div>
-            )}
+            {/* Zero-Re-render Razor Blade Hover Cut Line */}
+            <div
+              ref={razorLineRef}
+              style={{ display: "none" }}
+              className="absolute top-0 bottom-0 left-0 w-[1.5px] bg-rose-500 pointer-events-none z-30 will-change-transform"
+            />
+
+            {/* Zero-Re-render Live Drag / Trim Timecode HUD Pill */}
+            <div
+              ref={hudRef}
+              style={{ display: "none" }}
+              className="absolute top-0 left-0 z-50 pointer-events-none px-1.5 py-0.5 rounded-[4px] bg-black/90 border border-white/20 text-[9.5px] font-mono tabular-nums text-white whitespace-nowrap shadow-md will-change-transform"
+            />
           </div>
 
           {/* Crisp Accent Playhead Needle */}
           <TimelinePlayhead zoomLevel={zoomLevel} scrollRef={scrollRef} />
         </div>
       </div>
+
+      {/* Single Shared Pro NLE Clip Context Menu */}
+      {contextMenu && contextMenuClip && (
+        <div
+          ref={contextMenuRef}
+          role="menu"
+          aria-label="Clip actions"
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          className="fixed z-50 min-w-[204px] bg-[var(--panel-elevated)] border border-[var(--panel-border-strong)] rounded-md p-1 shadow-xl text-[11px] text-zinc-200 select-none"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className={CTX_ITEM_CLS}
+            onClick={() => {
+              useEditorStore.getState().splitAtPlayhead();
+              setContextMenu(null);
+            }}
+          >
+            <span>Split at Playhead</span>
+            <span className="text-[10px] text-zinc-400 font-mono">⌘B</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className={CTX_ITEM_CLS}
+            onClick={() => {
+              useEditorStore.getState().duplicateClip(contextMenuClip.id);
+              setContextMenu(null);
+            }}
+          >
+            <span>Duplicate</span>
+            <span className="text-[10px] text-zinc-400 font-mono">⌘D</span>
+          </button>
+
+          {contextMenuClip.linkedClipId && (
+            <button
+              type="button"
+              role="menuitem"
+              className={CTX_ITEM_CLS}
+              onClick={() => {
+                useEditorStore.getState().unlinkClip(contextMenuClip.id);
+                setContextMenu(null);
+              }}
+            >
+              <span>Unlink Audio / Video</span>
+            </button>
+          )}
+
+          <div role="separator" className={CTX_SEP_CLS} />
+
+          {/* Quick Speed Presets */}
+          {(contextMenuClip.kind === "video" || contextMenuClip.kind === "audio") && (
+            <div className="px-2 py-1 flex items-center justify-between gap-2">
+              <span className="text-[10px] text-zinc-400">Speed</span>
+              <div className="flex items-center gap-0.5">
+                {SPEED_OPTIONS.map((spd) => {
+                  const active = Math.abs(contextMenuClip.speed - spd) < 0.05;
+                  return (
+                    <button
+                      key={spd}
+                      type="button"
+                      onClick={() => {
+                        useEditorStore
+                          .getState()
+                          .updateClip(contextMenuClip.id, { speed: spd }, true);
+                        setContextMenu(null);
+                      }}
+                      className={`px-1.5 py-0.5 rounded-[3px] font-mono text-[9.5px] cursor-pointer transition-colors ${
+                        active
+                          ? "bg-[var(--accent)] text-white"
+                          : "bg-[var(--panel-input)] text-zinc-300 hover:bg-white/10"
+                      }`}
+                    >
+                      {spd}x
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {(contextMenuClip.kind === "audio" || contextMenuClip.kind === "video") && (
+            <button
+              type="button"
+              role="menuitem"
+              className={CTX_ITEM_CLS}
+              onClick={() => {
+                useEditorStore
+                  .getState()
+                  .updateClip(contextMenuClip.id, { muted: !contextMenuClip.muted }, true);
+                setContextMenu(null);
+              }}
+            >
+              <span>{contextMenuClip.muted ? "Unmute Clip" : "Mute Clip"}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            role="menuitem"
+            className={CTX_ITEM_CLS}
+            onClick={() => {
+              useEditorStore.getState().resetClipEffects(contextMenuClip.id);
+              setContextMenu(null);
+            }}
+          >
+            <span>Reset Effects &amp; Speed</span>
+          </button>
+
+          <div role="separator" className={CTX_SEP_CLS} />
+
+          <button
+            type="button"
+            role="menuitem"
+            className={CTX_ITEM_CLS}
+            onClick={() => {
+              useEditorStore.getState().deleteClip(contextMenuClip.id);
+              setContextMenu(null);
+            }}
+          >
+            <span>Delete</span>
+            <span className="text-[10px] text-zinc-400 font-mono">Del</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="w-full flex items-center justify-between gap-4 px-2 py-1 rounded-[4px] outline-none cursor-pointer text-left text-red-400 hover:bg-red-600 hover:text-white transition-colors"
+            onClick={() => {
+              useEditorStore.getState().rippleDeleteClip(contextMenuClip.id);
+              setContextMenu(null);
+            }}
+          >
+            <span>Ripple Delete</span>
+            <span className="text-[10px] opacity-75 font-mono">⇧Del</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }
