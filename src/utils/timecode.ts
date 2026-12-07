@@ -68,3 +68,13 @@ export function formatDurationCompact(seconds: number): string {
   const s = Math.floor(safe % 60);
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
+
+/**
+ * Formats seconds into simple M:SS format (e.g. "0:05", "12:34").
+ */
+export function formatMinutesSeconds(sec: number): string {
+  const safe = Number.isFinite(sec) ? Math.max(0, sec) : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
+}

@@ -22,6 +22,13 @@ export default defineConfig(async () => ({
     rollupOptions: {
       output: {
         manualChunks: {
+          vendor: [
+            "react",
+            "react-dom",
+            "react-dom/client",
+            "zustand",
+            "react-resizable-panels",
+          ],
           radix: [
             "@radix-ui/react-context-menu",
             "@radix-ui/react-dropdown-menu",

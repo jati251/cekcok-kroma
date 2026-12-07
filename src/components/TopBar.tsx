@@ -64,7 +64,6 @@ export function TopBar({
   const setProject = useEditorStore((s) => s.setProject);
   const editorMode = useEditorStore((s) => s.editorMode);
   const setEditorMode = useEditorStore((s) => s.setEditorMode);
-  const lowResProxyMode = useEditorStore((s) => s.lowResProxyMode);
   const studioTheme = useEditorStore((s) => s.studioTheme);
   const setStudioTheme = useEditorStore((s) => s.setStudioTheme);
   const setLeftDrawerTab = useEditorStore((s) => s.setLeftDrawerTab);
@@ -149,7 +148,7 @@ export function TopBar({
       const loaded = await importMediaWithNativeDialog(
         (id, patch) => updateAsset(id, patch),
         (msg) => msg && showToast(msg),
-        lowResProxyMode
+        useEditorStore.getState().lowResProxyMode
       );
       if (loaded && loaded.length > 0) {
         addAssets(loaded);

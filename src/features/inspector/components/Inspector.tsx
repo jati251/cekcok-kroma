@@ -42,8 +42,14 @@ const FONT_WEIGHTS: Array<{ label: string; value: ClipTextStyle["fontWeight"] }>
 const BACKDROP_SWATCHES = ["#000000", "#0a0b0e", "#18181b", "#0f172a", "#ffffff"];
 
 export function Inspector() {
-  const selectedClipId = useEditorStore((s) => s.selectedClipId);
-  const tracks = useEditorStore((s) => s.tracks);
+  const selectedClip = useEditorStore<TimelineClip | null>((s) => {
+    if (!s.selectedClipId) return null;
+    for (const t of s.tracks) {
+      const found = t.items.find((c) => c.id === s.selectedClipId);
+      if (found) return found;
+    }
+    return null;
+  });
   const project = useEditorStore((s) => s.project);
   const setProject = useEditorStore((s) => s.setProject);
   const pushHistory = useEditorStore((s) => s.pushHistory);
@@ -62,32 +68,25 @@ export function Inspector() {
   // Store user's chosen tab per clip ID so selecting a different clip picks its best default tab without useEffect
   const [tabChoice, setTabChoice] = useState<{ clipId: string; tab: InspectorTab } | null>(null);
 
-  const selectedClip = useMemo<TimelineClip | null>(() => {
-    if (!selectedClipId) return null;
-    for (const t of tracks) {
-      const found = t.items.find((c) => c.id === selectedClipId);
-      if (found) return found;
-    }
-    return null;
-  }, [tracks, selectedClipId]);
+  const selectedClipKind = selectedClip?.kind;
 
   const availableTabs = useMemo<
     Array<{ id: InspectorTab; label: string; icon: typeof Sliders }>
   >(() => {
-    if (!selectedClip) return [];
-    if (selectedClip.kind === "text") {
+    if (!selectedClipKind) return [];
+    if (selectedClipKind === "text") {
       return [
         { id: "text", label: "Text", icon: Type },
         { id: "basic", label: "Motion", icon: Sliders },
       ];
     }
-    if (selectedClip.kind === "audio") {
+    if (selectedClipKind === "audio") {
       return [
         { id: "audio", label: "Audio", icon: Volume2 },
         { id: "basic", label: "Speed & Fades", icon: Sliders },
       ];
     }
-    if (selectedClip.kind === "image") {
+    if (selectedClipKind === "image") {
       return [
         { id: "basic", label: "Video", icon: Sliders },
         { id: "color", label: "Color", icon: Palette },
@@ -98,7 +97,7 @@ export function Inspector() {
       { id: "color", label: "Color", icon: Palette },
       { id: "audio", label: "Audio", icon: Volume2 },
     ];
-  }, [selectedClip]);
+  }, [selectedClipKind]);
 
   const activeTab: InspectorTab = useMemo(() => {
     if (!selectedClip || availableTabs.length === 0) return "basic";

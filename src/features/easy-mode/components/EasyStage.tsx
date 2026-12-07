@@ -26,6 +26,7 @@ import {
   isTauriEnv,
 } from "../../../engine/mediaLoader";
 import { PreviewQuality, TimelineClip } from "../../../types/editor";
+import { formatMinutesSeconds } from "../../../utils/timecode";
 import { VIDEO_TEMPLATES } from "../../templates";
 
 const QUALITY_ORDER: PreviewQuality[] = ["auto", "half", "quarter", "full"];
@@ -35,13 +36,6 @@ const QUALITY_LABEL: Record<PreviewQuality, string> = {
   half: "1/2",
   quarter: "1/4",
 };
-
-function formatSimpleTime(sec: number): string {
-  const safe = Number.isFinite(sec) ? Math.max(0, sec) : 0;
-  const mins = Math.floor(safe / 60);
-  const secs = Math.floor(safe % 60);
-  return `${mins}:${secs.toString().padStart(2, "0")}`;
-}
 
 interface EasyStageProps {
   onOpenTemplates?: () => void;
@@ -56,7 +50,6 @@ interface EasyStageProps {
 export function EasyStage({ onOpenTemplates }: EasyStageProps) {
   const project = useEditorStore((s) => s.project);
   const totalDuration = useEditorStore((s) => s.sequenceDuration);
-  const lowResProxyMode = useEditorStore((s) => s.lowResProxyMode);
   const previewQuality = useEditorStore((s) => s.previewQuality);
   const setPreviewQuality = useEditorStore((s) => s.setPreviewQuality);
   const isPlaying = useEditorStore((s) => s.isPlaying);
@@ -145,7 +138,7 @@ export function EasyStage({ onOpenTemplates }: EasyStageProps) {
     const dur = Math.max(0.01, totalDurRef.current);
     const ratio = Math.max(0, Math.min(1, pos / dur));
     if (currentTimeRef.current) {
-      currentTimeRef.current.textContent = formatSimpleTime(pos);
+      currentTimeRef.current.textContent = formatMinutesSeconds(pos);
     }
     if (progressFillRef.current) {
       progressFillRef.current.style.transform = `scaleX(${ratio})`;
@@ -228,7 +221,7 @@ export function EasyStage({ onOpenTemplates }: EasyStageProps) {
       const loaded = await importMediaWithNativeDialog(
         (id, patch) => updateAsset(id, patch),
         (msg) => msg && showToast(msg),
-        lowResProxyMode
+        useEditorStore.getState().lowResProxyMode
       );
       if (loaded && loaded.length > 0) {
         addAssets(loaded);
@@ -485,7 +478,7 @@ export function EasyStage({ onOpenTemplates }: EasyStageProps) {
           </div>
 
           <span className="font-mono tabular-nums text-[10.5px] text-zinc-500 w-9 shrink-0">
-            {formatSimpleTime(totalDuration)}
+            {formatMinutesSeconds(totalDuration)}
           </span>
 
           <button

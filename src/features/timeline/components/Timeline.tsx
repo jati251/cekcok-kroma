@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { useEditorStore } from "../../../stores/useEditorStore";
 import { formatDurationCompact, formatTimecode } from "../../../utils/timecode";
+import { isInfiniteSourceKind, MIN_CLIP_DURATION } from "../../../utils/timelineOps";
 import { calculateEdgeSnap, calculateSnapPosition } from "../utils/snapHelper";
 import { TimelineClip } from "./TimelineClip";
 import { TimelineRulerCanvas } from "./TimelineRulerCanvas";
@@ -44,7 +45,6 @@ import { KromaTooltip } from "../../../components/KromaTooltip";
 
 const TRACK_HEADER_WIDTH = 132;
 const DRAG_DEADZONE_PX = 4;
-const MIN_CLIP_DURATION = 0.1;
 const VIRTUAL_OVERSCAN_PX = 250;
 const SCROLL_UPDATE_THRESHOLD_PX = 60;
 
@@ -65,10 +65,6 @@ const NEXT_HEIGHT: Record<TrackHeight, TrackHeight> = {
   normal: "tall",
   tall: "compact",
 };
-
-function isInfiniteKind(kind: ClipModel["kind"]): boolean {
-  return kind === "image" || kind === "text";
-}
 
 /**
  * Isolated ruler timecode updated via zero-overhead playback clock (zero React re-renders).
@@ -981,7 +977,7 @@ export function Timeline() {
         const { clip: c, linkedClip: lc, edge: ed, initialStart, initialDuration, initialTrimIn } =
           sess;
         const speed = Math.max(0.25, Math.min(4, c.speed || 1));
-        const infinite = isInfiniteKind(c.kind);
+        const infinite = isInfiniteSourceKind(c.kind);
 
         const exclude = [c.id];
         if (lc) exclude.push(lc.id);

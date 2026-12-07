@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import {
   AlertCircle,
@@ -25,13 +25,7 @@ import {
   isTauriEnv,
 } from "../../../engine/mediaLoader";
 import { MediaAsset } from "../../../types/editor";
-
-function formatShortDuration(sec: number): string {
-  const safe = Number.isFinite(sec) ? Math.max(0, sec) : 0;
-  const m = Math.floor(safe / 60);
-  const s = Math.floor(safe % 60);
-  return `${m}:${s.toString().padStart(2, "0")}`;
-}
+import { formatMinutesSeconds } from "../../../utils/timecode";
 
 function formatResBadge(w: number, h: number): string | null {
   if (!w || !h) return null;
@@ -153,11 +147,14 @@ export function MediaBin() {
     }
   };
 
-  const filteredAssets = assets.filter((a) => {
-    const matchesKind = filterKind === "all" || a.kind === filterKind;
-    const matchesQuery = a.name.toLowerCase().includes(query.trim().toLowerCase());
-    return matchesKind && matchesQuery;
-  });
+  const filteredAssets = useMemo(() => {
+    const trimmed = query.trim().toLowerCase();
+    return assets.filter((a) => {
+      const matchesKind = filterKind === "all" || a.kind === filterKind;
+      const matchesQuery = !trimmed || a.name.toLowerCase().includes(trimmed);
+      return matchesKind && matchesQuery;
+    });
+  }, [assets, filterKind, query]);
 
   // Require a 5px pointer move before activating DragGhost so double-clicks never flash a ghost
   const handlePointerDownAsset = (e: React.PointerEvent, asset: MediaAsset) => {
@@ -458,7 +455,7 @@ export function MediaBin() {
 
                           {/* Duration */}
                           <span className="absolute bottom-1 right-1 px-1 py-[1px] bg-black/80 text-[8.5px] font-mono tabular-nums text-zinc-200 rounded-[3px] leading-none">
-                            {formatShortDuration(asset.duration)}
+                            {formatMinutesSeconds(asset.duration)}
                           </span>
 
                           {/* Quick Add Button */}
@@ -534,7 +531,7 @@ export function MediaBin() {
                             </span>
                           )}
                           <span className="font-mono tabular-nums text-[9.5px] text-zinc-400">
-                            {formatShortDuration(asset.duration)}
+                            {formatMinutesSeconds(asset.duration)}
                           </span>
                           <button
                             type="button"
