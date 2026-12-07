@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
+  ArrowUpCircle,
   Check,
   ChevronDown,
   Download,
@@ -85,6 +86,7 @@ export function TopBar({
   const appendAssetToTimeline = useEditorStore((s) => s.appendAssetToTimeline);
   const setExportOpen = useEditorStore((s) => s.setExportOpen);
   const setShortcutsOpen = useEditorStore((s) => s.setShortcutsOpen);
+  const setUpdateOpen = useEditorStore((s) => s.setUpdateOpen);
   const newProject = useEditorStore((s) => s.newProject);
   const exportProjectJSON = useEditorStore((s) => s.exportProjectJSON);
   const importProjectJSON = useEditorStore((s) => s.importProjectJSON);
@@ -329,6 +331,15 @@ export function TopBar({
               >
                 <span>Keyboard Shortcuts</span>
                 <span className="text-[10px] opacity-60 font-mono">?</span>
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                className={menuItemCls}
+                onSelect={() => setUpdateOpen(true)}
+              >
+                <span className="flex items-center gap-1.5">
+                  <ArrowUpCircle size={11} /> Check for Updates...
+                </span>
+                <span className="text-[10px] opacity-60 font-mono">v{__APP_VERSION__}</span>
               </DropdownMenu.Item>
             </DropdownMenu.Content>
           </DropdownMenu.Portal>

@@ -217,6 +217,8 @@ export interface EditorStore {
   setExportOpen: (open: boolean) => void;
   isShortcutsOpen: boolean;
   setShortcutsOpen: (open: boolean) => void;
+  isUpdateOpen: boolean;
+  setUpdateOpen: (open: boolean) => void;
   toastMessage: string | null;
   showToast: (msg: string) => void;
 
@@ -1970,6 +1972,8 @@ export const useEditorStore = create<EditorStore>((rawSet, get) => {
   setExportOpen: (open) => set({ isExportOpen: open }),
   isShortcutsOpen: false,
   setShortcutsOpen: (open) => set({ isShortcutsOpen: open }),
+  isUpdateOpen: false,
+  setUpdateOpen: (open) => set({ isUpdateOpen: open }),
   toastMessage: null,
   showToast: (msg) => {
     if (toastTimer) clearTimeout(toastTimer);

@@ -14,12 +14,16 @@ import { EasyWorkspace } from "./features/easy-mode/components/EasyWorkspace";
 import { useEditorStore } from "./stores/useEditorStore";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { ingestNativePaths, isTauriEnv } from "./engine/mediaLoader";
+import { checkForAppUpdate } from "./services/updaterService";
 
 const ExportModal = lazy(() =>
   import("./components/ExportModal").then((m) => ({ default: m.ExportModal }))
 );
 const ShortcutsModal = lazy(() =>
   import("./components/ShortcutsModal").then((m) => ({ default: m.ShortcutsModal }))
+);
+const UpdateModal = lazy(() =>
+  import("./components/UpdateModal").then((m) => ({ default: m.UpdateModal }))
 );
 
 type LayoutMode = "wide" | "medium" | "compact";
@@ -42,6 +46,7 @@ export function App() {
   const setInspectorOpen = useEditorStore((s) => s.setInspectorOpen);
   const isExportOpen = useEditorStore((s) => s.isExportOpen);
   const isShortcutsOpen = useEditorStore((s) => s.isShortcutsOpen);
+  const isUpdateOpen = useEditorStore((s) => s.isUpdateOpen);
 
   const [layoutMode, setLayoutMode] = useState<LayoutMode>(() =>
     getLayoutMode(typeof window !== "undefined" ? window.innerWidth : 1280)
@@ -112,6 +117,21 @@ export function App() {
   );
 
   useKeyboardShortcuts();
+
+  // Auto-check for app updates silently 1.5s after startup (same behavior as CekcokDraw)
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    const timer = setTimeout(() => {
+      checkForAppUpdate()
+        .then((info) => {
+          if (info.available) {
+            useEditorStore.getState().setUpdateOpen(true);
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, []);
 
   // Track responsive breakpoint for window resizing
   useEffect(() => {
@@ -484,6 +504,11 @@ export function App() {
         {isShortcutsOpen && (
           <Suspense fallback={null}>
             <ShortcutsModal />
+          </Suspense>
+        )}
+        {isUpdateOpen && (
+          <Suspense fallback={null}>
+            <UpdateModal />
           </Suspense>
         )}
       </div>

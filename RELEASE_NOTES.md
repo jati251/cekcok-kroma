@@ -1,5 +1,8 @@
 # Cekcok Kroma Release Notes
 
+## v0.2.1
+- **Check for Updates & Startup Auto-Check**: Added native *Help → Check for Updates...* and app menu trigger, silent startup update check, interactive download/signature-verification progress modal (`UpdateModal`), and automatic restart & apply via `tauri-plugin-process`.
+
 ## v0.2.0
 - **GPU WebGL2 Single-Canvas Compositor**: Replaced stacked DOM `<video>` & CSS filters with a WebGL2 shader pipeline (transform, color grading, opacity/fade, 9-tap GPU blur, cached text textures, Canvas2D fallback) and `src`-pooled decoders across split cuts.
 - **Virtualized Canvas Timeline**: Replaced DOM ruler ticks and SVG waveforms with HiDPI `<canvas>` renderers, added horizontal clip virtualization, single shared context menu, zero-rerender drag/trim via DOM refs, and cached `sequenceDuration`.

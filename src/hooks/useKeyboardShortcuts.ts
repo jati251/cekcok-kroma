@@ -45,7 +45,7 @@ export function useKeyboardShortcuts() {
       const st = useEditorStore.getState();
 
       // Block timeline/editing shortcuts while a modal dialog is open
-      if (st.isExportOpen || st.isShortcutsOpen) {
+      if (st.isExportOpen || st.isShortcutsOpen || st.isUpdateOpen) {
         if (e.key === "?" && st.isShortcutsOpen) {
           st.setShortcutsOpen(false);
         }
@@ -327,8 +327,11 @@ export function useKeyboardShortcuts() {
         case "export_frame":
           st.setExportOpen(true);
           break;
+        case "check_updates":
+          st.setUpdateOpen(true);
+          break;
         case "about_app":
-          st.showToast("Cekcok Kroma — Desktop Video Editor");
+          st.showToast(`Cekcok Kroma v${__APP_VERSION__} — Desktop Video Editor`);
           break;
       }
     })
