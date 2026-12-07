@@ -184,11 +184,6 @@ pub fn append_h264_encoder_args_opts(
     }
 }
 
-#[allow(dead_code)]
-pub fn append_h264_encoder_args(args: &mut Vec<String>, ffmpeg: &str, bitrate_k: &str) {
-    append_h264_encoder_args_opts(args, ffmpeg, bitrate_k, true);
-}
-
 /// Appends optimal HEVC (H.265) video encoder flags, preferring verified GPU hardware encoders
 /// when `allow_hw` is true and falling back to fast software `libx265`.
 /// Returns `true` if a hardware encoder was selected.
@@ -279,11 +274,6 @@ pub fn append_hevc_encoder_args_opts(
             false
         }
     }
-}
-
-#[allow(dead_code)]
-pub fn append_hevc_encoder_args(args: &mut Vec<String>, ffmpeg: &str, bitrate_k: &str) {
-    append_hevc_encoder_args_opts(args, ffmpeg, bitrate_k, true);
 }
 
 fn locate_binary_uncached(name: &str) -> String {
@@ -637,13 +627,6 @@ pub struct ProxyBuildResult {
     pub playable_path: String,
     pub stream_url: String,
     pub is_proxy: bool,
-}
-
-/// Registers a local media file with the multi-threaded localhost HTTP Range server
-/// and returns its streaming URL (bypasses WKWebView `asset://` IPC bottlenecks).
-#[tauri::command]
-pub fn get_media_stream_url(path: String) -> String {
-    crate::media_server::register_path(Path::new(&path))
 }
 
 pub fn probe_has_audio(ffprobe: &str, path: &str) -> bool {

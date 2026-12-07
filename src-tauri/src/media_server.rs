@@ -314,7 +314,7 @@ fn handle_connection(mut stream: TcpStream, state: &'static MediaServerState) {
 }
 
 fn ensure_server() -> &'static MediaServerState {
-    *MEDIA_SERVER.get_or_init(|| {
+    MEDIA_SERVER.get_or_init(|| {
         let listener =
             TcpListener::bind("127.0.0.1:0").expect("failed to bind local media server");
         let port = listener
@@ -333,11 +333,9 @@ fn ensure_server() -> &'static MediaServerState {
         thread::Builder::new()
             .name("kroma-media-http".into())
             .spawn(move || {
-                for incoming in listener.incoming() {
-                    if let Ok(stream) = incoming {
-                        let s = state_ref;
-                        thread::spawn(move || handle_connection(stream, s));
-                    }
+                for stream in listener.incoming().flatten() {
+                    let s = state_ref;
+                    thread::spawn(move || handle_connection(stream, s));
                 }
             })
             .expect("failed to spawn media server thread");
