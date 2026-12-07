@@ -1,4 +1,10 @@
-import { ClipColorGrade, ProjectSettings, TimelineClip, Track } from "../types/editor";
+import { ProjectSettings, TimelineClip, Track } from "../types/editor";
+import {
+  buildColorGradeCssFilter,
+  clampMediaTime,
+  computeFadeFactor,
+} from "../utils/mediaUtils";
+import { drawTextStyleToContext } from "../utils/textRasterizer";
 
 export interface CompositorRenderOptions {
   /** Render resolution multiplier (1 = full, 0.5 = half, 0.25 = quarter) for fast preview */
@@ -30,56 +36,6 @@ interface ImagePoolEntry {
   src: string;
   el: HTMLImageElement;
   loaded: boolean;
-}
-
-function buildFilterString(g: ClipColorGrade): string {
-  const hasB = g.brightness !== 100;
-  const hasC = g.contrast !== 100;
-  const hasS = g.saturate !== 100;
-  const hasH = g.hue !== 0;
-  const hasBlur = g.blur > 0;
-  if (!hasB && !hasC && !hasS && !hasH && !hasBlur) return "none";
-
-  const parts: string[] = [];
-  if (hasB) parts.push(`brightness(${g.brightness}%)`);
-  if (hasC) parts.push(`contrast(${g.contrast}%)`);
-  if (hasS) parts.push(`saturate(${g.saturate}%)`);
-  if (hasH) parts.push(`hue-rotate(${g.hue}deg)`);
-  if (hasBlur) parts.push(`blur(${g.blur}px)`);
-  return parts.join(" ");
-}
-
-function computeFadeAlpha(
-  localTime: number,
-  duration: number,
-  fadeIn: number,
-  fadeOut: number
-): number {
-  let alpha = 1;
-  if (fadeIn > 0 && localTime < fadeIn) {
-    alpha = Math.min(alpha, Math.max(0, localTime / fadeIn));
-  }
-  if (fadeOut > 0 && localTime > duration - fadeOut) {
-    alpha = Math.min(alpha, Math.max(0, (duration - localTime) / fadeOut));
-  }
-  return alpha;
-}
-
-function hexToRgba(hex: string, alphaPercent: number): string {
-  const clean = hex.replace("#", "");
-  const r = parseInt(clean.slice(0, 2), 16) || 0;
-  const g = parseInt(clean.slice(2, 4), 16) || 0;
-  const b = parseInt(clean.slice(4, 6), 16) || 0;
-  return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alphaPercent / 100))})`;
-}
-
-function clampVideoTime(video: HTMLVideoElement, clip: TimelineClip, rawTarget: number): number {
-  const mediaDur =
-    Number.isFinite(video.duration) && video.duration > 0
-      ? Math.min(clip.sourceDuration, video.duration)
-      : clip.sourceDuration;
-  const maxTime = Math.max(0, mediaDur - 0.03);
-  return Math.max(0, Math.min(maxTime, rawTarget));
 }
 
 /**
@@ -285,7 +241,7 @@ export class KromaCompositor {
         }
 
         const localTime = playhead - clip.start;
-        const fade = computeFadeAlpha(
+        const fade = computeFadeFactor(
           localTime,
           clip.duration,
           clip.transition.fadeIn,
@@ -300,10 +256,11 @@ export class KromaCompositor {
           if (!entry) continue;
 
           const video = entry.el;
-          const targetSourceTime = clampVideoTime(
+          const targetSourceTime = clampMediaTime(
             video,
-            clip,
-            clip.trimIn + localTime * clip.speed
+            clip.sourceDuration,
+            clip.trimIn + localTime * clip.speed,
+            0.03
           );
           const baseRate = Math.max(0.25, Math.min(4, clip.speed));
 
@@ -414,7 +371,12 @@ export class KromaCompositor {
             );
           }
         } else if (clip.kind === "text" && clip.textStyle) {
-          this.drawTextLayer(ctx, virtualW, virtualH, clip, opacity);
+          drawTextStyleToContext(ctx, clip.textStyle, {
+            transform: clip.transform,
+            canvasWidth: virtualW,
+            canvasHeight: virtualH,
+            opacity,
+          });
         }
       }
     }
@@ -432,7 +394,7 @@ export class KromaCompositor {
         const entry = this.getVideoEntry(clip);
         if (!entry) continue;
         if (!entry.el.paused) entry.el.pause();
-        const targetTrim = clampVideoTime(entry.el, clip, clip.trimIn);
+        const targetTrim = clampMediaTime(entry.el, clip.sourceDuration, clip.trimIn, 0.03);
         entry.preseekedTo = targetTrim;
         if (
           entry.el.readyState >= 1 &&
@@ -510,79 +472,14 @@ export class KromaCompositor {
 
     ctx.save();
     ctx.globalAlpha = opacity;
-    if (!bypassEffects) {
-      const filter = buildFilterString(clip.colorGrade);
-      if (filter !== "none") ctx.filter = filter;
-    }
+    const filter = buildColorGradeCssFilter(clip.colorGrade, { bypassEffects });
+    if (filter !== "none") ctx.filter = filter;
 
     ctx.translate(canvasW / 2 + x, canvasH / 2 + y);
     if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
     ctx.scale(scaleFactor * (flipH ? -1 : 1), scaleFactor * (flipV ? -1 : 1));
 
     ctx.drawImage(source, -drawW / 2, -drawH / 2, drawW, drawH);
-    ctx.restore();
-  }
-
-  private drawTextLayer(
-    ctx: CanvasRenderingContext2D,
-    canvasW: number,
-    canvasH: number,
-    clip: TimelineClip,
-    opacity: number
-  ): void {
-    const style = clip.textStyle;
-    if (!style || !style.text.trim()) return;
-
-    const { x, y, scale, rotation, flipH, flipV } = clip.transform;
-    const scaleFactor = scale / 100;
-
-    ctx.save();
-    ctx.globalAlpha = opacity;
-    ctx.translate(canvasW / 2 + x, canvasH / 2 + y);
-    if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
-    ctx.scale(scaleFactor * (flipH ? -1 : 1), scaleFactor * (flipV ? -1 : 1));
-
-    ctx.font = `${style.fontWeight} ${style.fontSize}px ${style.fontFamily}`;
-    ctx.textBaseline = "middle";
-    ctx.textAlign = style.align;
-
-    const lines = style.text.split("\n");
-    const lineHeight = style.fontSize * 1.24;
-    const totalH = lines.length * lineHeight;
-
-    let maxLineW = 0;
-    for (const line of lines) {
-      const m = ctx.measureText(line);
-      if (m.width > maxLineW) maxLineW = m.width;
-    }
-
-    if (style.backgroundOpacity > 0) {
-      const padX = style.fontSize * 0.45;
-      const padY = style.fontSize * 0.25;
-      const boxW = maxLineW + padX * 2;
-      const boxH = totalH + padY * 2;
-      let boxX = -boxW / 2;
-      if (style.align === "left") boxX = -padX;
-      if (style.align === "right") boxX = -boxW + padX;
-
-      ctx.fillStyle = hexToRgba(style.backgroundColor, style.backgroundOpacity);
-      ctx.beginPath();
-      ctx.roundRect(boxX, -boxH / 2, boxW, boxH, Math.min(24, style.fontSize * 0.25));
-      ctx.fill();
-    }
-
-    if (style.shadow) {
-      ctx.shadowColor = "rgba(0, 0, 0, 0.72)";
-      ctx.shadowBlur = Math.max(4, style.fontSize * 0.14);
-      ctx.shadowOffsetY = Math.max(2, style.fontSize * 0.05);
-    }
-
-    ctx.fillStyle = style.color;
-    lines.forEach((line, i) => {
-      const ly = -totalH / 2 + lineHeight * (i + 0.5);
-      ctx.fillText(line, 0, ly);
-    });
-
     ctx.restore();
   }
 

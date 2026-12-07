@@ -1,4 +1,11 @@
-import { ClipColorGrade, ProjectSettings, TimelineClip, Track } from "../types/editor";
+import { ProjectSettings, TimelineClip, Track } from "../types/editor";
+import {
+  buildColorGradeCssFilter,
+  clampMediaTime,
+  computeFadeFactor,
+  setPreservesPitch,
+} from "../utils/mediaUtils";
+import { drawTextStyleToContext } from "../utils/textRasterizer";
 import { sharedAudioEngine } from "./audioEngine";
 import {
   CompositorLayer,
@@ -95,74 +102,6 @@ const NEXT_CLIP_MAX_AHEAD_SEC = 6.0;
 const KEEP_BEHIND_SEC = 1.5;
 const SECONDARY_HARD_SEEK_COOLDOWN_MS = 1500;
 const SECONDARY_DRIFT_THRESHOLD_SEC = 0.45;
-
-function setVideoPreservesPitch(video: HTMLVideoElement): void {
-  const v = video as HTMLVideoElement & {
-    preservesPitch?: boolean;
-    webkitPreservesPitch?: boolean;
-  };
-  if ("preservesPitch" in v) {
-    v.preservesPitch = true;
-  }
-  if ("webkitPreservesPitch" in v) {
-    v.webkitPreservesPitch = true;
-  }
-}
-
-function buildSnapshotCssFilter(
-  g: ClipColorGrade,
-  bypassEffects: boolean
-): string {
-  if (bypassEffects) return "none";
-  const hasBrightness = g.brightness !== 100;
-  const hasContrast = g.contrast !== 100;
-  const hasSaturate = g.saturate !== 100;
-  const hasHue = g.hue !== 0;
-  const hasBlur = g.blur > 0;
-  if (!hasBrightness && !hasContrast && !hasSaturate && !hasHue && !hasBlur) {
-    return "none";
-  }
-  const parts: string[] = [];
-  if (hasBrightness) parts.push(`brightness(${g.brightness}%)`);
-  if (hasContrast) parts.push(`contrast(${g.contrast}%)`);
-  if (hasSaturate) parts.push(`saturate(${g.saturate}%)`);
-  if (hasHue) parts.push(`hue-rotate(${g.hue}deg)`);
-  if (hasBlur) parts.push(`blur(${g.blur.toFixed(2)}px)`);
-  return parts.join(" ");
-}
-
-function computeFadeAlpha(
-  localTime: number,
-  duration: number,
-  fadeIn: number,
-  fadeOut: number
-): number {
-  let alpha = 1;
-  if (fadeIn > 0 && localTime < fadeIn) {
-    alpha = Math.min(alpha, Math.max(0, localTime / fadeIn));
-  }
-  if (fadeOut > 0 && localTime > duration - fadeOut) {
-    alpha = Math.min(alpha, Math.max(0, (duration - localTime) / fadeOut));
-  }
-  return alpha;
-}
-
-function hexToRgba(hex: string, alphaPercent: number): string {
-  const clean = hex.replace("#", "");
-  const r = parseInt(clean.slice(0, 2), 16) || 0;
-  const g = parseInt(clean.slice(2, 4), 16) || 0;
-  const b = parseInt(clean.slice(4, 6), 16) || 0;
-  return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alphaPercent / 100))})`;
-}
-
-function clampSourceTime(video: HTMLVideoElement, clip: TimelineClip, rawTarget: number): number {
-  const mediaDur =
-    Number.isFinite(video.duration) && video.duration > 0
-      ? Math.min(clip.sourceDuration, video.duration)
-      : clip.sourceDuration;
-  const maxTime = Math.max(0, mediaDur - 0.03);
-  return Math.max(0, Math.min(maxTime, rawTarget));
-}
 
 function seekVideoElement(video: HTMLVideoElement, target: number, fast: boolean): void {
   const safe = Math.max(0, target);
@@ -312,7 +251,7 @@ export class KromaStageEngine {
     video.playsInline = true;
     video.preload = "auto";
     video.disableRemotePlayback = true;
-    setVideoPreservesPitch(video);
+    setPreservesPitch(video);
 
     // Keep 1x1 hidden in DOM so WebKit/AVFoundation & WebView2 keep hardware decoding alive
     video.style.position = "absolute";
@@ -648,7 +587,7 @@ export class KromaStageEngine {
         }
 
         const localTime = playhead - clip.start;
-        const fade = computeFadeAlpha(
+        const fade = computeFadeFactor(
           localTime,
           clip.duration,
           clip.transition.fadeIn,
@@ -671,7 +610,7 @@ export class KromaStageEngine {
           const video = slot.el;
           activeVideoElements.set(clip.id, video);
 
-          const targetSourceTime = clampSourceTime(video, clip, rawSourceTime);
+          const targetSourceTime = clampMediaTime(video, clip.sourceDuration, rawSourceTime, 0.03);
           const effectiveRate = Math.max(0.25, Math.min(4, clip.speed * Math.abs(globalRate)));
 
           if (isPlaying && !isReverseShuttle) {
@@ -934,7 +873,7 @@ export class KromaStageEngine {
         const video = slot.el;
         if (!video.paused) video.pause();
 
-        const targetTrim = clampSourceTime(video, clip, clip.trimIn);
+        const targetTrim = clampMediaTime(video, clip.sourceDuration, clip.trimIn, 0.03);
         slot.preseekedTo = targetTrim;
         if (
           video.readyState >= 1 &&
@@ -1034,7 +973,7 @@ export class KromaStageEngine {
       for (const clip of track.items) {
         if (playhead < clip.start || playhead >= clip.start + clip.duration) continue;
         const localTime = playhead - clip.start;
-        const fade = computeFadeAlpha(
+        const fade = computeFadeFactor(
           localTime,
           clip.duration,
           clip.transition.fadeIn,
@@ -1074,7 +1013,12 @@ export class KromaStageEngine {
             );
           }
         } else if (clip.kind === "text" && clip.textStyle && clip.textStyle.text.trim()) {
-          this.drawSnapshotText(ctx, project.width, project.height, clip, opacity);
+          drawTextStyleToContext(ctx, clip.textStyle, {
+            transform: clip.transform,
+            canvasWidth: project.width,
+            canvasHeight: project.height,
+            opacity,
+          });
         }
       }
     }
@@ -1116,66 +1060,12 @@ export class KromaStageEngine {
 
     ctx.save();
     ctx.globalAlpha = opacity;
-    const flt = buildSnapshotCssFilter(clip.colorGrade, bypassEffects);
+    const flt = buildColorGradeCssFilter(clip.colorGrade, { bypassEffects });
     if (flt !== "none") ctx.filter = flt;
     ctx.translate(canvasW / 2 + x, canvasH / 2 + y);
     if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
     ctx.scale(scaleFactor * (flipH ? -1 : 1), scaleFactor * (flipV ? -1 : 1));
     ctx.drawImage(source, -drawW / 2, -drawH / 2, drawW, drawH);
-    ctx.restore();
-  }
-
-  private drawSnapshotText(
-    ctx: CanvasRenderingContext2D,
-    canvasW: number,
-    canvasH: number,
-    clip: TimelineClip,
-    opacity: number
-  ): void {
-    const style = clip.textStyle;
-    if (!style) return;
-    const { x, y, scale, rotation, flipH, flipV } = clip.transform;
-    const scaleFactor = scale / 100;
-
-    ctx.save();
-    ctx.globalAlpha = opacity;
-    ctx.translate(canvasW / 2 + x, canvasH / 2 + y);
-    if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
-    ctx.scale(scaleFactor * (flipH ? -1 : 1), scaleFactor * (flipV ? -1 : 1));
-    ctx.font = `${style.fontWeight} ${style.fontSize}px ${style.fontFamily}`;
-    ctx.textBaseline = "middle";
-    ctx.textAlign = style.align;
-
-    const lines = style.text.split("\n");
-    const lineHeight = style.fontSize * 1.24;
-    const totalH = lines.length * lineHeight;
-    let maxLineW = 0;
-    for (const line of lines) {
-      const m = ctx.measureText(line);
-      if (m.width > maxLineW) maxLineW = m.width;
-    }
-    if (style.backgroundOpacity > 0) {
-      const padX = style.fontSize * 0.45;
-      const padY = style.fontSize * 0.25;
-      const boxW = maxLineW + padX * 2;
-      const boxH = totalH + padY * 2;
-      let boxX = -boxW / 2;
-      if (style.align === "left") boxX = -padX;
-      if (style.align === "right") boxX = -boxW + padX;
-      ctx.fillStyle = hexToRgba(style.backgroundColor, style.backgroundOpacity);
-      ctx.beginPath();
-      ctx.roundRect(boxX, -boxH / 2, boxW, boxH, Math.min(24, style.fontSize * 0.25));
-      ctx.fill();
-    }
-    if (style.shadow) {
-      ctx.shadowColor = "rgba(0, 0, 0, 0.72)";
-      ctx.shadowBlur = Math.max(4, style.fontSize * 0.14);
-      ctx.shadowOffsetY = Math.max(2, style.fontSize * 0.05);
-    }
-    ctx.fillStyle = style.color;
-    lines.forEach((line, i) => {
-      ctx.fillText(line, 0, -totalH / 2 + lineHeight * (i + 0.5));
-    });
     ctx.restore();
   }
 

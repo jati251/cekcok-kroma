@@ -1,4 +1,6 @@
 import { ClipColorGrade, ClipTextStyle, ClipTransform } from "../types/editor";
+import { buildColorGradeCssFilter, parseHexColorRgb } from "../utils/mediaUtils";
+import { rasterizeTextClipToCanvas } from "../utils/textRasterizer";
 
 export interface CompositorVisualLayer {
   kind: "video" | "image";
@@ -191,61 +193,6 @@ void main() {
   outColor = vec4(rgb, alpha);
 }
 `;
-
-function parseHexColorRgb(hex: string): [number, number, number] {
-  const clean = (hex || "#000000").replace("#", "").trim();
-  if (clean.length === 3) {
-    const r = parseInt(clean[0] + clean[0], 16);
-    const g = parseInt(clean[1] + clean[1], 16);
-    const b = parseInt(clean[2] + clean[2], 16);
-    return [
-      Number.isFinite(r) ? r / 255 : 0,
-      Number.isFinite(g) ? g / 255 : 0,
-      Number.isFinite(b) ? b / 255 : 0,
-    ];
-  }
-  const r = parseInt(clean.slice(0, 2), 16);
-  const g = parseInt(clean.slice(2, 4), 16);
-  const b = parseInt(clean.slice(4, 6), 16);
-  return [
-    Number.isFinite(r) ? r / 255 : 0,
-    Number.isFinite(g) ? g / 255 : 0,
-    Number.isFinite(b) ? b / 255 : 0,
-  ];
-}
-
-function hexToRgbaString(hex: string, alphaPercent: number): string {
-  const [r, g, b] = parseHexColorRgb(hex);
-  const a = Math.max(0, Math.min(1, alphaPercent / 100));
-  return `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, ${a})`;
-}
-
-function buildFallbackCssFilter(
-  g: ClipColorGrade,
-  quality: number,
-  renderScale: number,
-  bypassEffects: boolean
-): string {
-  if (bypassEffects) return "none";
-  const hasBrightness = g.brightness !== 100;
-  const hasContrast = g.contrast !== 100;
-  const hasSaturate = g.saturate !== 100;
-  const hasHue = g.hue !== 0;
-  const hasBlur = g.blur > 0 && quality > 0.25;
-  if (!hasBrightness && !hasContrast && !hasSaturate && !hasHue && !hasBlur) {
-    return "none";
-  }
-  const parts: string[] = [];
-  if (hasBrightness) parts.push(`brightness(${g.brightness}%)`);
-  if (hasContrast) parts.push(`contrast(${g.contrast}%)`);
-  if (hasSaturate) parts.push(`saturate(${g.saturate}%)`);
-  if (hasHue) parts.push(`hue-rotate(${g.hue}deg)`);
-  if (hasBlur) {
-    const scaledBlur = Math.max(0.5, g.blur * Math.min(quality, renderScale));
-    parts.push(`blur(${scaledBlur.toFixed(2)}px)`);
-  }
-  return parts.join(" ");
-}
 
 /**
  * Single-Canvas WebGL2 GPU Preview Compositor with graceful Canvas2D fallback.
@@ -556,116 +503,33 @@ export class KromaWebGLCompositor {
       return existing;
     }
 
-    const mCtx = this.ensureMeasureCtx();
-    if (!mCtx) return null;
-
-    const fontSpec = `${style.fontWeight} ${style.fontSize}px ${style.fontFamily}`;
-    mCtx.font = fontSpec;
-
-    const lines = style.text.split("\n");
-    const lineHeight = style.fontSize * 1.24;
-    const totalH = Math.max(lineHeight, lines.length * lineHeight);
-    let maxLineW = 0;
-    for (let i = 0; i < lines.length; i++) {
-      const w = mCtx.measureText(lines[i]).width;
-      if (w > maxLineW) maxLineW = w;
-    }
-
-    const hasBg = style.backgroundOpacity > 0;
-    const padX = hasBg ? style.fontSize * 0.45 : 0;
-    const padY = hasBg ? style.fontSize * 0.25 : 0;
-    const boxW = Math.max(2, maxLineW + padX * 2);
-    const boxH = Math.max(2, totalH + padY * 2);
-    const shadowMargin = useShadow ? Math.ceil(Math.max(8, style.fontSize * 0.35)) : 4;
-
-    const logicalW = boxW + shadowMargin * 2;
-    const logicalH = boxH + shadowMargin * 2;
-
-    // Fit within GPU max texture size
-    const maxDim = Math.max(logicalW, logicalH);
-    const clampedPixelScale =
-      maxDim * quantizedScale > this.maxTextureSize
-        ? this.maxTextureSize / maxDim
-        : quantizedScale;
-
-    const pixelW = Math.max(2, Math.ceil(logicalW * clampedPixelScale));
-    const pixelH = Math.max(2, Math.ceil(logicalH * clampedPixelScale));
-
-    const canvas = existing ? existing.canvas : document.createElement("canvas");
-    if (canvas.width !== pixelW || canvas.height !== pixelH) {
-      canvas.width = pixelW;
-      canvas.height = pixelH;
-    }
-
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return null;
-
-    ctx.clearRect(0, 0, pixelW, pixelH);
-    ctx.save();
-    ctx.scale(clampedPixelScale, clampedPixelScale);
-
-    if (hasBg) {
-      ctx.fillStyle = hexToRgbaString(style.backgroundColor, style.backgroundOpacity);
-      const radius = Math.min(24, style.fontSize * 0.25);
-      ctx.beginPath();
-      if (typeof ctx.roundRect === "function") {
-        ctx.roundRect(shadowMargin, shadowMargin, boxW, boxH, radius);
-      } else {
-        ctx.rect(shadowMargin, shadowMargin, boxW, boxH);
-      }
-      ctx.fill();
-    }
-
-    if (useShadow) {
-      ctx.shadowColor = "rgba(0, 0, 0, 0.72)";
-      ctx.shadowBlur = Math.max(4, style.fontSize * 0.14);
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = Math.max(2, style.fontSize * 0.05);
-    }
-
-    ctx.font = fontSpec;
-    ctx.fillStyle = style.color;
-    ctx.textBaseline = "middle";
-    ctx.textAlign = style.align;
-
-    let textDrawX = shadowMargin + boxW / 2;
-    if (style.align === "left") {
-      textDrawX = shadowMargin + padX;
-    } else if (style.align === "right") {
-      textDrawX = shadowMargin + boxW - padX;
-    }
-
-    for (let i = 0; i < lines.length; i++) {
-      const textDrawY = shadowMargin + padY + lineHeight * (i + 0.5);
-      ctx.fillText(lines[i], textDrawX, textDrawY);
-    }
-    ctx.restore();
-
-    let anchorOffsetX = 0;
-    if (style.align === "left") {
-      anchorOffsetX = maxLineW / 2;
-    } else if (style.align === "right") {
-      anchorOffsetX = -maxLineW / 2;
-    }
+    const rasterized = rasterizeTextClipToCanvas(style, {
+      enableShadow: useShadow,
+      pixelScale: quantizedScale,
+      maxTextureSize: this.maxTextureSize,
+      existingCanvas: existing?.canvas,
+      measureCtx: this.ensureMeasureCtx(),
+    });
+    if (!rasterized) return null;
 
     const record: TextRasterRecord = existing
       ? existing
       : {
           sig,
-          canvas,
-          logicalW,
-          logicalH,
-          anchorOffsetX,
-          anchorOffsetY: 0,
+          canvas: rasterized.canvas,
+          logicalW: rasterized.logicalW,
+          logicalH: rasterized.logicalH,
+          anchorOffsetX: rasterized.anchorOffsetX,
+          anchorOffsetY: rasterized.anchorOffsetY,
           texture: null,
           uploadedToGl: false,
         };
 
     record.sig = sig;
-    record.logicalW = logicalW;
-    record.logicalH = logicalH;
-    record.anchorOffsetX = anchorOffsetX;
-    record.anchorOffsetY = 0;
+    record.logicalW = rasterized.logicalW;
+    record.logicalH = rasterized.logicalH;
+    record.anchorOffsetX = rasterized.anchorOffsetX;
+    record.anchorOffsetY = rasterized.anchorOffsetY;
     record.uploadedToGl = false;
 
     this.textCache.set(slotKey, record);
@@ -909,12 +773,11 @@ export class KromaWebGLCompositor {
 
         ctx.save();
         ctx.globalAlpha = layer.opacity;
-        const flt = buildFallbackCssFilter(
-          layer.colorGrade,
-          layer.quality,
-          renderScale,
-          layer.bypassEffects
-        );
+        const flt = buildColorGradeCssFilter(layer.colorGrade, {
+          bypassEffects: layer.bypassEffects,
+          disableBlur: layer.quality <= 0.25,
+          blurScale: Math.min(layer.quality, renderScale),
+        });
         if (flt !== "none") {
           ctx.filter = flt;
         }

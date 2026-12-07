@@ -1,4 +1,9 @@
 import { TimelineClip, Track } from "../types/editor";
+import {
+  clampMediaTime,
+  computeFadeFactor,
+  setPreservesPitch,
+} from "../utils/mediaUtils";
 
 interface AudioSlot {
   slotId: string;
@@ -31,35 +36,6 @@ interface ActiveAudioTrackRange {
   endSource: number;
 }
 
-function setAudioPreservesPitch(el: HTMLAudioElement): void {
-  const a = el as HTMLAudioElement & {
-    preservesPitch?: boolean;
-    webkitPreservesPitch?: boolean;
-  };
-  if ("preservesPitch" in a) {
-    a.preservesPitch = true;
-  }
-  if ("webkitPreservesPitch" in a) {
-    a.webkitPreservesPitch = true;
-  }
-}
-
-function computeFadeGain(
-  localTime: number,
-  duration: number,
-  fadeIn: number,
-  fadeOut: number
-): number {
-  let factor = 1;
-  if (fadeIn > 0 && localTime < fadeIn) {
-    factor = Math.min(factor, Math.max(0, localTime / fadeIn));
-  }
-  if (fadeOut > 0 && localTime > duration - fadeOut) {
-    factor = Math.min(factor, Math.max(0, (duration - localTime) / fadeOut));
-  }
-  return factor;
-}
-
 function calcRms(arr: Uint8Array): number {
   let sum = 0;
   for (let i = 0; i < arr.length; i++) {
@@ -68,15 +44,6 @@ function calcRms(arr: Uint8Array): number {
   }
   const rms = Math.sqrt(sum / arr.length);
   return Math.min(1, rms * 2.8);
-}
-
-function clampAudioTime(el: HTMLAudioElement, clip: TimelineClip, rawTarget: number): number {
-  const mediaDur =
-    Number.isFinite(el.duration) && el.duration > 0
-      ? Math.min(clip.sourceDuration, el.duration)
-      : clip.sourceDuration;
-  const maxTime = Math.max(0, mediaDur - 0.02);
-  return Math.max(0, Math.min(maxTime, rawTarget));
 }
 
 function sampleClipWaveformLevel(clip: TimelineClip, sourceTime: number): number {
@@ -294,7 +261,7 @@ export class KromaAudioEngine {
     el.preload = "auto";
     el.muted = true;
     el.volume = 0;
-    setAudioPreservesPitch(el);
+    setPreservesPitch(el);
 
     let sourceNode: MediaElementAudioSourceNode | null = null;
     let gainNode: GainNode | null = null;
@@ -569,7 +536,7 @@ export class KromaAudioEngine {
         if (pairedVideoEl) {
           if (isActive && effectivePlaying) {
             const localTime = playhead - clip.start;
-            const fade = computeFadeGain(
+            const fade = computeFadeFactor(
               localTime,
               clip.duration,
               clip.transition.fadeIn,
@@ -636,9 +603,9 @@ export class KromaAudioEngine {
         });
 
         const el = slot.element;
-        const targetSourceTime = clampAudioTime(el, clip, rawSourceTime);
+        const targetSourceTime = clampMediaTime(el, clip.sourceDuration, rawSourceTime, 0.02);
 
-        const fade = computeFadeGain(
+        const fade = computeFadeFactor(
           localTime,
           clip.duration,
           clip.transition.fadeIn,
@@ -777,7 +744,7 @@ export class KromaAudioEngine {
         this.applySlotGain(slot, 0, true);
         const el = slot.element;
         if (!el.paused) el.pause();
-        const targetTrim = clampAudioTime(el, clip, clip.trimIn);
+        const targetTrim = clampMediaTime(el, clip.sourceDuration, clip.trimIn, 0.02);
         slot.preseekedTo = targetTrim;
         if (
           el.readyState >= 1 &&
