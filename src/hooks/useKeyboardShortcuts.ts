@@ -1,10 +1,32 @@
 import { useEffect } from "react";
-import { getSequenceDuration, useEditorStore } from "../stores/useEditorStore";
+import { listen } from "@tauri-apps/api/event";
+import { useEditorStore } from "../stores/useEditorStore";
+import { getSequenceDuration } from "../utils/timelineOps";
 import { sharedAudioEngine } from "../engine/audioEngine";
+import { isTauriEnv } from "../engine/mediaLoader";
 import { getLivePlayhead } from "../engine/playbackClock";
 
 const SHUTTLE_FORWARD = [1, 2, 4] as const;
 const SHUTTLE_REVERSE = [-1, -2, -4] as const;
+
+function togglePlayPause(): void {
+  const st = useEditorStore.getState();
+  const totalDur = getSequenceDuration(st.tracks);
+  if (!st.isPlaying && totalDur <= 0.01) {
+    st.showToast("Add media or choose a template first");
+    return;
+  }
+  sharedAudioEngine.resume();
+  if (!st.isPlaying) {
+    st.setPlaybackRate(1);
+    if (getLivePlayhead() >= totalDur - 0.05) {
+      st.setPlayheadPosition(st.inPoint ?? 0);
+    }
+    st.setIsPlaying(true);
+  } else {
+    st.setIsPlaying(false);
+  }
+}
 
 export function useKeyboardShortcuts() {
   useEffect(() => {
@@ -85,21 +107,7 @@ export function useKeyboardShortcuts() {
       // Play / Pause (Space)
       if (e.code === "Space") {
         e.preventDefault();
-        const totalDur = getSequenceDuration(st.tracks);
-        if (!st.isPlaying && totalDur <= 0.01) {
-          st.showToast("Add media or choose a template first");
-          return;
-        }
-        sharedAudioEngine.resume();
-        if (!st.isPlaying) {
-          st.setPlaybackRate(1);
-          if (getLivePlayhead() >= totalDur - 0.05) {
-            st.setPlayheadPosition(st.inPoint ?? 0);
-          }
-          st.setIsPlaying(true);
-        } else {
-          st.setIsPlaying(false);
-        }
+        togglePlayPause();
         return;
       }
 
@@ -278,5 +286,63 @@ export function useKeyboardShortcuts() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Wire up native OS menu bar actions emitted by Tauri backend
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+
+    void listen<string>("native-menu-action", (event) => {
+      const st = useEditorStore.getState();
+      switch (event.payload) {
+        case "new_project":
+          st.newProject();
+          st.showToast("New project created");
+          break;
+        case "undo_action":
+          st.undo();
+          break;
+        case "redo_action":
+          st.redo();
+          break;
+        case "delete_clip":
+          if (st.selectedClipIds.length > 0 || st.selectedClipId) {
+            st.deleteSelectedClips(st.editorMode === "easy");
+          }
+          break;
+        case "razor_cut":
+          st.splitAtPlayhead();
+          break;
+        case "mark_in":
+          st.setInPoint(getLivePlayhead());
+          break;
+        case "mark_out":
+          st.setOutPoint(getLivePlayhead());
+          break;
+        case "play_pause":
+          togglePlayPause();
+          break;
+        case "export_frame":
+          st.setExportOpen(true);
+          break;
+        case "about_app":
+          st.showToast("Cekcok Kroma — Desktop Video Editor");
+          break;
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        // Ignore if Tauri event bridge is unavailable
+      });
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
   }, []);
 }
