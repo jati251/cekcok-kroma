@@ -120,6 +120,34 @@ fn build_atempo_chain(speed: f64) -> Vec<String> {
     filters
 }
 
+/// Returns `true` if the clip requires an alpha channel during compositing
+/// (pre-rasterized transparent overlays, partial opacity, fade in/out, rotation,
+/// or potentially transparent image formats). Opaque video clips stay in `yuv420p`
+/// to avoid ~2x RGBA conversion and memory bandwidth overhead.
+fn clip_needs_alpha(clip: &NativeExportVideoClip) -> bool {
+    if clip.kind == "overlay_png" {
+        return true;
+    }
+    let opacity = clip.opacity.clamp(0.0, 1.0);
+    let dur = clip.duration.max(0.04);
+    let fi = clip.fade_in.clamp(0.0, dur);
+    let fo = clip.fade_out.clamp(0.0, dur);
+    if opacity < 0.999 || fi > 0.01 || fo > 0.01 || clip.rotation.abs() > 0.05 {
+        return true;
+    }
+    if clip.kind == "image" {
+        let ext = Path::new(&clip.file_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if matches!(ext.as_str(), "png" | "webp" | "gif" | "svg" | "tif" | "tiff") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Builds the complete FFmpeg CLI argument vector for native multi-layer export.
 /// Returns `(args, used_hw_encoder)`.
 pub fn build_native_export_args(
@@ -151,9 +179,14 @@ pub fn build_native_export_args(
     // 1. Video inputs + overlay filter graph
     let mut current_video_label = String::new();
     if !is_audio_only {
+        let base_fmt = if matches!(req.format.as_str(), "mov-prores" | "gif") {
+            "rgba"
+        } else {
+            "yuv420p"
+        };
         filter_parts.push(format!(
-            "color=c={}:s={}x{}:r={}:d={:.4},format=rgba[base0]",
-            bg, w, h, fps, total_dur
+            "color=c={}:s={}x{}:r={}:d={:.4},format={}[base0]",
+            bg, w, h, fps, total_dur, base_fmt
         ));
         current_video_label = "base0".to_string();
 
@@ -289,28 +322,33 @@ pub fn build_native_export_args(
                 chain.push(format!("gblur=sigma={:.2}", radius));
             }
 
-            chain.push("format=rgba".to_string());
+            let needs_alpha = clip_needs_alpha(clip);
+            if needs_alpha {
+                chain.push("format=rgba".to_string());
 
-            if clip.rotation.abs() > 0.05 {
-                let rad = clip.rotation * std::f64::consts::PI / 180.0;
-                chain.push(format!(
-                    "rotate={:.6}:ow='rotw({:.6})':oh='roth({:.6})':c=0x00000000",
-                    rad, rad, rad
-                ));
-            }
+                if clip.rotation.abs() > 0.05 {
+                    let rad = clip.rotation * std::f64::consts::PI / 180.0;
+                    chain.push(format!(
+                        "rotate={:.6}:ow='rotw({:.6})':oh='roth({:.6})':c=0x00000000",
+                        rad, rad, rad
+                    ));
+                }
 
-            if opacity < 0.999 {
-                chain.push(format!("colorchannelmixer=aa={:.4}", opacity));
-            }
-            if fi > 0.01 {
-                chain.push(format!("fade=t=in:st=0:d={:.4}:alpha=1", fi));
-            }
-            if fo > 0.01 {
-                let fo_start = (dur - fo).max(0.0);
-                chain.push(format!(
-                    "fade=t=out:st={:.4}:d={:.4}:alpha=1",
-                    fo_start, fo
-                ));
+                if opacity < 0.999 {
+                    chain.push(format!("colorchannelmixer=aa={:.4}", opacity));
+                }
+                if fi > 0.01 {
+                    chain.push(format!("fade=t=in:st=0:d={:.4}:alpha=1", fi));
+                }
+                if fo > 0.01 {
+                    let fo_start = (dur - fo).max(0.0);
+                    chain.push(format!(
+                        "fade=t=out:st={:.4}:d={:.4}:alpha=1",
+                        fo_start, fo
+                    ));
+                }
+            } else {
+                chain.push("format=yuv420p".to_string());
             }
 
             if start_s > 0.001 {
@@ -924,5 +962,95 @@ mod tests {
         assert!(mp3_res.file_size > 5_000);
 
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_opaque_clip_fast_path_avoids_rgba() {
+        let dir = std::env::temp_dir().join("cekcok-kroma-opaque-export-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let dummy_video = dir.join("opaque.mp4");
+        let dummy_overlay = dir.join("text.png");
+        fs::write(&dummy_video, b"stub").expect("write stub video");
+        fs::write(&dummy_overlay, b"stub").expect("write stub png");
+
+        let make_clip = |file_path: String, kind: &str| NativeExportVideoClip {
+            file_path,
+            kind: kind.to_string(),
+            start: 0.0,
+            duration: 2.0,
+            trim_in: 0.0,
+            speed: 1.0,
+            opacity: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            x: 0.0,
+            y: 0.0,
+            scale: 100.0,
+            rotation: 0.0,
+            flip_h: false,
+            flip_v: false,
+            brightness: 100.0,
+            contrast: 100.0,
+            saturate: 100.0,
+            hue: 0.0,
+            blur: 0.0,
+        };
+
+        let opaque_clip = make_clip(dummy_video.to_string_lossy().to_string(), "video");
+        assert!(!clip_needs_alpha(&opaque_clip));
+
+        let mut rotated_clip = opaque_clip.clone();
+        rotated_clip.rotation = 5.0;
+        assert!(clip_needs_alpha(&rotated_clip));
+
+        let mut faded_clip = opaque_clip.clone();
+        faded_clip.fade_in = 0.25;
+        assert!(clip_needs_alpha(&faded_clip));
+
+        let mut translucent_clip = opaque_clip.clone();
+        translucent_clip.opacity = 0.8;
+        assert!(clip_needs_alpha(&translucent_clip));
+
+        let overlay_clip = make_clip(dummy_overlay.to_string_lossy().to_string(), "overlay_png");
+        assert!(clip_needs_alpha(&overlay_clip));
+
+        // Verify filter_complex for an opaque MP4 export uses yuv420p and NEVER forces format=rgba
+        let req = NativeExportRequest {
+            output_path: dir.join("out.mp4").to_string_lossy().to_string(),
+            format: "mp4-h264".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_mbps: 4.0,
+            duration: 2.0,
+            background_color: "#000000".to_string(),
+            video_clips: vec![opaque_clip],
+            audio_clips: vec![],
+        };
+        let (args, _) = build_native_export_args(&req, "ffmpeg", "ffprobe", false)
+            .expect("build args for opaque clip");
+        let fc_idx = args.iter().position(|a| a == "-filter_complex").expect("filter_complex flag");
+        let fc = &args[fc_idx + 1];
+        assert!(!fc.contains("format=rgba"), "opaque clip filter graph should not force format=rgba: {}", fc);
+        assert!(fc.contains("format=yuv420p[vc0]"), "opaque clip should stay in yuv420p: {}", fc);
+
+        // Verify mixed timeline (opaque clip + overlay_png) keeps clip 0 in yuv420p and clip 1 in rgba
+        let mixed_req = NativeExportRequest {
+            video_clips: vec![
+                make_clip(dummy_video.to_string_lossy().to_string(), "video"),
+                overlay_clip,
+            ],
+            ..req
+        };
+        let (mixed_args, _) = build_native_export_args(&mixed_req, "ffmpeg", "ffprobe", false)
+            .expect("build args for mixed clips");
+        let mixed_fc_idx = mixed_args.iter().position(|a| a == "-filter_complex").unwrap();
+        let mixed_fc = &mixed_args[mixed_fc_idx + 1];
+        assert!(mixed_fc.contains("format=yuv420p[vc0]"));
+        assert!(mixed_fc.contains("format=rgba[vc1]"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

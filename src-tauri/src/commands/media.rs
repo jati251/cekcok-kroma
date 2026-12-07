@@ -820,30 +820,27 @@ fn expected_proxy_path(path: &Path, kind: &str, low_res_proxy: bool) -> Result<P
     }
 }
 
-/// Determines whether a video will significantly benefit from an edit-optimized
-/// zero-B-frame, short-GOP (0.5s keyframe) hardware proxy for butter-smooth multi-layer
-/// playback and instant scrubbing (export always uses original full-res `original_path`).
+/// Determines whether a video needs a background proxy.
+/// Native hardware-decodable videos (`is_webview_native_video`) decode directly on GPU
+/// (VideoToolbox on macOS, Media Foundation on Windows) and return `false` by default
+/// (zero background transcoding on import), unless `low_res_proxy` is explicitly enabled
+/// or the file is not natively decodable.
 fn wants_edit_proxy(
     width: u32,
     height: u32,
-    file_size: u64,
-    duration: f64,
+    ext: &str,
     video_codec: &str,
+    audio_codec: &str,
     low_res_proxy: bool,
 ) -> bool {
+    let is_native = is_webview_native_video(ext, video_codec, audio_codec);
+    if !is_native {
+        return true;
+    }
     if low_res_proxy {
         return width > 960 || height > 540 || !matches!(video_codec, "h264" | "avc1");
     }
-    // 1080p+, 4K, HEVC/VP9/AV1, or >6 Mbps consumer long-GOP footage benefits massively
-    let est_bps = if duration > 0.25 {
-        (file_size as f64 * 8.0) / duration
-    } else {
-        0.0
-    };
-    width > 1280
-        || height > 720
-        || est_bps > 6_000_000.0
-        || !matches!(video_codec, "h264" | "avc1")
+    false
 }
 
 /// Instant non-blocking media probe (<30ms for video/audio, <1ms for common images).
@@ -944,7 +941,7 @@ fn probe_media_fast_sync(path_str: String, low_res_proxy: bool) -> Result<Probed
 
     // Video handling
     let native_ok = is_webview_native_video(&ext, &video_codec, &audio_codec);
-    let wants_edit = wants_edit_proxy(width, height, file_size, duration, &video_codec, low_res_proxy);
+    let wants_edit = wants_edit_proxy(width, height, &ext, &video_codec, &audio_codec, low_res_proxy);
     let needs_any_proxy = !native_ok || wants_edit;
 
     if !needs_any_proxy {
@@ -1152,7 +1149,7 @@ fn prepare_media_sync(path_str: String, low_res_proxy: bool) -> Result<PreparedM
         });
     }
 
-    let wants_edit = wants_edit_proxy(width, height, file_size, duration, &video_codec, low_res_proxy);
+    let wants_edit = wants_edit_proxy(width, height, &ext, &video_codec, &audio_codec, low_res_proxy);
 
     if !wants_edit && is_webview_native_video(&ext, &video_codec, &audio_codec) {
         let stream_url = crate::media_server::register_path(Path::new(&path_str));
@@ -1176,9 +1173,8 @@ fn prepare_media_sync(path_str: String, low_res_proxy: bool) -> Result<PreparedM
     let out_path = expected_proxy_path(&path, "video", low_res_proxy)?;
     if !out_path.exists() {
         let tmp_path = out_path.with_extension("tmp.mp4");
-        // Only direct-remux if codec is already lightweight H.264 <= 720p; otherwise transcode
-        // to an ultra-smooth zero-B-frame short-GOP edit proxy (instant seeking & multi-layer play).
-        let can_remux_video = !wants_edit && matches!(video_codec.as_str(), "h264" | "avc1");
+        // Direct-remux non-native H.264 containers (e.g. MKV -> MP4) when low-res proxy is not requested
+        let can_remux_video = !low_res_proxy && matches!(video_codec.as_str(), "h264" | "avc1");
         let mut remux_ok = false;
 
         if can_remux_video {
@@ -1415,12 +1411,12 @@ pub async fn extract_video_thumbnails(
             })
             .collect();
 
-        // Extract missing thumbnails with bounded concurrency (up to 3 parallel ffmpeg seeks)
+        // Extract missing thumbnails with bounded concurrency (up to 2 parallel ffmpeg seeks)
         let missing: Vec<&(usize, f64, PathBuf)> =
             jobs.iter().filter(|(_, _, p)| !p.exists()).collect();
 
         if !missing.is_empty() {
-            for chunk in missing.chunks(3) {
+            for chunk in missing.chunks(2) {
                 std::thread::scope(|s| {
                     for (_, ts, out_path) in chunk {
                         let ffmpeg_ref = &ffmpeg;
@@ -1428,16 +1424,22 @@ pub async fn extract_video_thumbnails(
                         s.spawn(move || {
                             let ts_str = format!("{:.3}", ts);
                             let tmp_path = out_path.with_extension("tmp.jpg");
-                            let status = silent_command(ffmpeg_ref)
+                            // Fast keyframe-only seek first to minimize CPU decode work
+                            let fast_ok = silent_command(ffmpeg_ref)
                                 .args([
                                     "-y",
                                     "-v",
                                     "error",
+                                    "-skip_frame",
+                                    "nokey",
                                     "-ss",
                                     &ts_str,
                                     "-noaccurate_seek",
                                     "-i",
                                     path_ref,
+                                    "-an",
+                                    "-sn",
+                                    "-dn",
                                     "-frames:v",
                                     "1",
                                     "-vf",
@@ -1448,13 +1450,48 @@ pub async fn extract_video_thumbnails(
                                     "1",
                                 ])
                                 .arg(&tmp_path)
-                                .output();
-                            if let Ok(o) = status {
-                                if o.status.success() && tmp_path.exists() {
-                                    let _ = fs::rename(&tmp_path, out_path);
-                                } else {
-                                    let _ = fs::remove_file(&tmp_path);
-                                }
+                                .output()
+                                .map(|o| o.status.success() && tmp_path.exists())
+                                .unwrap_or(false);
+
+                            if fast_ok {
+                                let _ = fs::rename(&tmp_path, out_path);
+                                return;
+                            }
+                            let _ = fs::remove_file(&tmp_path);
+
+                            // Fallback without -skip_frame nokey if seek landed past the last keyframe
+                            let fallback_ok = silent_command(ffmpeg_ref)
+                                .args([
+                                    "-y",
+                                    "-v",
+                                    "error",
+                                    "-ss",
+                                    &ts_str,
+                                    "-noaccurate_seek",
+                                    "-i",
+                                    path_ref,
+                                    "-an",
+                                    "-sn",
+                                    "-dn",
+                                    "-frames:v",
+                                    "1",
+                                    "-vf",
+                                    "scale=160:90:force_original_aspect_ratio=increase,crop=160:90",
+                                    "-q:v",
+                                    "6",
+                                    "-threads",
+                                    "1",
+                                ])
+                                .arg(&tmp_path)
+                                .output()
+                                .map(|o| o.status.success() && tmp_path.exists())
+                                .unwrap_or(false);
+
+                            if fallback_ok {
+                                let _ = fs::rename(&tmp_path, out_path);
+                            } else {
+                                let _ = fs::remove_file(&tmp_path);
                             }
                         });
                     }
@@ -1849,5 +1886,27 @@ mod tests {
         println!("Fast probe MP4 latency: {}ms | PNG header latency: {}ms", probe_ms, img_ms);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wants_edit_proxy_default_behavior() {
+        // Native hardware-decodable MP4s (1080p, 4K) must NOT trigger background proxy by default
+        assert!(!wants_edit_proxy(1920, 1080, "mp4", "h264", "aac", false));
+        assert!(!wants_edit_proxy(3840, 2160, "mp4", "h264", "aac", false));
+        assert!(!wants_edit_proxy(1920, 1080, "webm", "vp9", "opus", false));
+
+        #[cfg(target_os = "macos")]
+        assert!(!wants_edit_proxy(3840, 2160, "mov", "hevc", "aac", false));
+
+        // Explicit Proxy mode (low_res_proxy = true) builds proxy for >540p or non-H.264
+        assert!(wants_edit_proxy(1920, 1080, "mp4", "h264", "aac", true));
+        assert!(wants_edit_proxy(1280, 720, "webm", "vp9", "opus", true));
+        // Already low-res H.264 doesn't need proxy even when low_res_proxy = true
+        assert!(!wants_edit_proxy(854, 480, "mp4", "h264", "aac", true));
+
+        // Truly non-native containers or codecs still require proxy/remux by default
+        assert!(wants_edit_proxy(1920, 1080, "mkv", "h264", "aac", false));
+        assert!(wants_edit_proxy(1920, 1080, "avi", "mpeg4", "mp3", false));
+        assert!(wants_edit_proxy(1920, 1080, "mov", "prores", "pcm_s16le", false));
     }
 }
