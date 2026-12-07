@@ -1,6 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { MediaAsset } from "../types/editor";
+import { useEditorStore } from "../stores/useEditorStore";
 import { isLivePlaying } from "./playbackClock";
 
 export const SUPPORTED_VIDEO_EXTS = [
@@ -142,13 +143,12 @@ export function checkFfmpegAvailable(): Promise<FfmpegCapabilities> {
   return ffmpegCapPromise;
 }
 
-async function reportBgTask(
+function reportBgTask(
   id: string,
   label: string | null,
   progress?: number
-): Promise<void> {
+): void {
   try {
-    const { useEditorStore } = await import("../stores/useEditorStore");
     const store = useEditorStore.getState();
     if (label === null) {
       store.removeBackgroundTask(id);
@@ -625,7 +625,7 @@ function scheduleNativeEnrichment(
       const label = lowResProxy
         ? `Building 540p edit proxy: ${displayName}`
         : `Optimizing edit proxy: ${displayName}`;
-      void reportBgTask(taskId, label);
+      reportBgTask(taskId, label);
       try {
         const built = await invoke<ProxyBuildResult>("build_media_proxy", {
           path: probed.original_path,
@@ -647,7 +647,7 @@ function scheduleNativeEnrichment(
           status: probed.is_playable_now ? "ready" : "error",
         });
       } finally {
-        void reportBgTask(taskId, null);
+        reportBgTask(taskId, null);
       }
     });
   }
@@ -836,7 +836,7 @@ function scheduleDroppedFileTranscodeInTauri(
   if (!isTauriEnv() || !onEnrich) return;
   enqueueProxyJob(async () => {
     const taskId = `drop-transcode-${assetId}`;
-    void reportBgTask(taskId, `Converting ${file.name}...`);
+    reportBgTask(taskId, `Converting ${file.name}...`);
     try {
       const buf = await file.arrayBuffer();
       const tempPath = await invoke<string>("write_temp_media_raw", new Uint8Array(buf), {
@@ -879,7 +879,7 @@ function scheduleDroppedFileTranscodeInTauri(
     } catch {
       onEnrich(assetId, { status: "error" });
     } finally {
-      void reportBgTask(taskId, null);
+      reportBgTask(taskId, null);
     }
   });
 }

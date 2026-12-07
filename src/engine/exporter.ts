@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { MediaAsset, ProjectSettings, TimelineClip, Track } from "../types/editor";
+import { MediaAsset, ProjectSettings, Track } from "../types/editor";
+import { rasterizeTextClipToPng } from "../utils/textRasterizer";
 import { KromaAudioEngine } from "./audioEngine";
 import { KromaCompositor } from "./compositor";
 import { checkFfmpegAvailable, isTauriEnv } from "./mediaLoader";
@@ -247,97 +248,6 @@ export interface ExportResult {
   fileSize: number;
   engine: "native-ffmpeg" | "browser-canvas";
   elapsedMs: number;
-}
-
-function hexToRgba(hex: string, alphaPercent: number): string {
-  const clean = hex.replace("#", "");
-  const r = parseInt(clean.slice(0, 2), 16) || 0;
-  const g = parseInt(clean.slice(2, 4), 16) || 0;
-  const b = parseInt(clean.slice(4, 6), 16) || 0;
-  return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alphaPercent / 100))})`;
-}
-
-/**
- * Rasterizes a text clip to a pixel-exact full-canvas transparent PNG matching `compositor.ts`.
- * This works identically on every FFmpeg build (even without libfreetype/drawtext) and preserves
- * exact fonts, emoji, multiline alignment, rounded pill box, drop shadow, scale, and rotation!
- */
-async function rasterizeTextClipToPng(
-  clip: TimelineClip,
-  project: ProjectSettings,
-  exportWidth: number,
-  exportHeight: number
-): Promise<Uint8Array | null> {
-  const style = clip.textStyle;
-  if (!style || !style.text.trim()) return null;
-
-  const canvas = document.createElement("canvas");
-  canvas.width = exportWidth;
-  canvas.height = exportHeight;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return null;
-
-  const scaleX = exportWidth / Math.max(1, project.width);
-  const scaleY = exportHeight / Math.max(1, project.height);
-
-  ctx.save();
-  ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
-
-  const { x, y, scale, rotation, flipH, flipV } = clip.transform;
-  const scaleFactor = scale / 100;
-
-  ctx.translate(project.width / 2 + x, project.height / 2 + y);
-  if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
-  ctx.scale(scaleFactor * (flipH ? -1 : 1), scaleFactor * (flipV ? -1 : 1));
-
-  ctx.font = `${style.fontWeight} ${style.fontSize}px ${style.fontFamily}`;
-  ctx.textBaseline = "middle";
-  ctx.textAlign = style.align;
-
-  const lines = style.text.split("\n");
-  const lineHeight = style.fontSize * 1.24;
-  const totalH = lines.length * lineHeight;
-
-  let maxLineW = 0;
-  for (const line of lines) {
-    const m = ctx.measureText(line);
-    if (m.width > maxLineW) maxLineW = m.width;
-  }
-
-  if (style.backgroundOpacity > 0) {
-    const padX = style.fontSize * 0.45;
-    const padY = style.fontSize * 0.25;
-    const boxW = maxLineW + padX * 2;
-    const boxH = totalH + padY * 2;
-    let boxX = -boxW / 2;
-    if (style.align === "left") boxX = -padX;
-    if (style.align === "right") boxX = -boxW + padX;
-
-    ctx.fillStyle = hexToRgba(style.backgroundColor, style.backgroundOpacity);
-    ctx.beginPath();
-    ctx.roundRect(boxX, -boxH / 2, boxW, boxH, Math.min(24, style.fontSize * 0.25));
-    ctx.fill();
-  }
-
-  if (style.shadow) {
-    ctx.shadowColor = "rgba(0, 0, 0, 0.72)";
-    ctx.shadowBlur = Math.max(4, style.fontSize * 0.14);
-    ctx.shadowOffsetY = Math.max(2, style.fontSize * 0.05);
-  }
-
-  ctx.fillStyle = style.color;
-  lines.forEach((line, i) => {
-    const ly = -totalH / 2 + lineHeight * (i + 0.5);
-    ctx.fillText(line, 0, ly);
-  });
-
-  ctx.restore();
-
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob((b) => resolve(b), "image/png")
-  );
-  if (!blob) return null;
-  return new Uint8Array(await blob.arrayBuffer());
 }
 
 async function writeTempPng(bytes: Uint8Array, name: string): Promise<string> {
