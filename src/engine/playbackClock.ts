@@ -14,7 +14,6 @@ export type PlayheadListener = (pos: number, isPlaying: boolean) => void;
 
 let livePlayhead = 0;
 let livePlaying = false;
-let livePlaybackRate = 1;
 let liveScrubbing = false;
 let seekGeneration = 0;
 const listeners = new Set<PlayheadListener>();
@@ -25,15 +24,6 @@ export function getLivePlayhead(): number {
 
 export function isLivePlaying(): boolean {
   return livePlaying;
-}
-
-export function getLivePlaybackRate(): number {
-  return livePlaybackRate;
-}
-
-export function setLivePlaybackRate(rate: number): void {
-  if (!Number.isFinite(rate) || rate === 0) return;
-  livePlaybackRate = Math.max(-8, Math.min(8, rate));
 }
 
 export function isLiveScrubbing(): boolean {

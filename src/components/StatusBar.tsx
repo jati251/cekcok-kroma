@@ -12,7 +12,15 @@ const TOOL_LABELS: Record<string, string> = {
 export function StatusBar() {
   const editorMode = useEditorStore((s) => s.editorMode);
   const activeTool = useEditorStore((s) => s.activeTool);
-  const tracks = useEditorStore((s) => s.tracks);
+  const videoTracks = useEditorStore((s) =>
+    s.tracks.reduce((n, t) => n + (t.type === "video" ? 1 : 0), 0)
+  );
+  const audioTracks = useEditorStore((s) =>
+    s.tracks.reduce((n, t) => n + (t.type === "audio" ? 1 : 0), 0)
+  );
+  const totalClips = useEditorStore((s) =>
+    s.tracks.reduce((acc, t) => acc + t.items.length, 0)
+  );
   const seqDur = useEditorStore((s) => s.sequenceDuration);
   const project = useEditorStore((s) => s.project);
   const isSnapping = useEditorStore((s) => s.isSnapping);
@@ -23,9 +31,6 @@ export function StatusBar() {
   const toastMessage = useEditorStore((s) => s.toastMessage);
   const backgroundTasks = useEditorStore((s) => s.backgroundTasks);
 
-  const videoTracks = tracks.filter((t) => t.type === "video").length;
-  const audioTracks = tracks.filter((t) => t.type === "audio").length;
-  const totalClips = tracks.reduce((acc, t) => acc + t.items.length, 0);
   const activeTask = backgroundTasks[0] ?? null;
 
   return (
@@ -88,7 +93,7 @@ export function StatusBar() {
             <button
               type="button"
               onClick={toggleLinkedSelection}
-              title="Toggle linked A/V selection (L)"
+              title="Toggle linked A/V selection (⇧L)"
               aria-pressed={linkedSelection}
               className={`hidden sm:inline px-1 rounded-[3px] transition-colors cursor-pointer ${
                 linkedSelection

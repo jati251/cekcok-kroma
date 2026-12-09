@@ -31,7 +31,6 @@ export default defineConfig(async () => ({
             "react-dom",
             "react-dom/client",
             "zustand",
-            "react-resizable-panels",
           ],
           radix: [
             "@radix-ui/react-context-menu",

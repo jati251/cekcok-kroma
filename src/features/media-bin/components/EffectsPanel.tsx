@@ -1,4 +1,3 @@
-import { useMemo } from "react";
 import { Sparkles, Wand2, Zap } from "lucide-react";
 import { useEditorStore } from "../../../stores/useEditorStore";
 import { COLOR_PRESETS } from "../../../constants/editor";
@@ -21,23 +20,20 @@ const SPEED_PRESETS = [
 ];
 
 export function EffectsPanel() {
-  const tracks = useEditorStore((s) => s.tracks);
-  const selectedClipId = useEditorStore((s) => s.selectedClipId);
+  const selectedClip = useEditorStore<TimelineClip | null>((s) => {
+    if (!s.selectedClipId) return null;
+    for (const t of s.tracks) {
+      const found = t.items.find((c) => c.id === s.selectedClipId);
+      if (found) return found;
+    }
+    return null;
+  });
   const updateClipColor = useEditorStore((s) => s.updateClipColor);
   const updateClipTransition = useEditorStore((s) => s.updateClipTransition);
   const updateClip = useEditorStore((s) => s.updateClip);
   const applyColorToAllVisualClips = useEditorStore((s) => s.applyColorToAllVisualClips);
   const applyTransitionToAllClips = useEditorStore((s) => s.applyTransitionToAllClips);
   const showToast = useEditorStore((s) => s.showToast);
-
-  const selectedClip = useMemo<TimelineClip | null>(() => {
-    if (!selectedClipId) return null;
-    for (const t of tracks) {
-      const found = t.items.find((c) => c.id === selectedClipId);
-      if (found) return found;
-    }
-    return null;
-  }, [tracks, selectedClipId]);
 
   const canColorGrade =
     selectedClip !== null && (selectedClip.kind === "video" || selectedClip.kind === "image");

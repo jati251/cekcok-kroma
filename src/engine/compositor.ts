@@ -498,5 +498,3 @@ export class KromaCompositor {
     this.imagePool.clear();
   }
 }
-
-export const sharedCompositor = new KromaCompositor();

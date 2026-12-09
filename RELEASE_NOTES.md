@@ -1,5 +1,11 @@
 # Cekcok Kroma Release Notes
 
+## v0.2.2
+- **WebGL2 GPU & Playback Optimizations**: Switched video frame texture uploads to in-place `gl.texSubImage2D` (avoiding per-frame GPU texture reallocation), disabled unnecessary `preserveDrawingBuffer` copies for zero-copy swap, precomputed hue rotation trigonometry on CPU, cached background RGB parsing, and used cached `sequenceDuration` in the playback rAF loop.
+- **Lighter & Faster Startup Bundle**: Code-split `ProWorkspace` and `EasyWorkspace` with lazy loading (reducing main entry chunk by ~65% and removing `react-resizable-panels` from Easy Mode startup), lazy-loaded the browser fallback `KromaCompositor` only when needed, and removed unused `clsx`/`tailwind-merge` dependencies and dead code.
+- **Zero-Churn UI & Fine-Grained Selectors**: Moved `DragGhost` pointer tracking to direct DOM transforms (eliminating 120Hz Zustand writes during drag), replaced full `tracks` subscriptions with fine-grained selectors in `StatusBar`, `TemplatesPanel`, `EffectsPanel`, and `EasyDock`, and stripped duplicated base64 media caches from exported `.kroma.json` project files.
+- **Bug Fixes & Rust Backend Hardening**: Isolated browser export audio/compositor instances with full disposal (preventing permanent WebAudio degradation of live WKWebView playback and decoder leaks), ensured temp export intermediates are always cleaned up, wired native OS menu bar File actions (`Open`, `Save`, `Save As`, `Import Media`), and hardened the local Rust HTTP Range server with reused per-connection buffers, precomputed route prefix, `EINTR` retry, and early-EOF keep-alive protection.
+
 ## v0.2.1
 - **Check for Updates & Startup Auto-Check**: Added native *Help → Check for Updates...* and app menu trigger, silent startup update check, interactive download/signature-verification progress modal (`UpdateModal`), and automatic restart & apply via `tauri-plugin-process`.
 

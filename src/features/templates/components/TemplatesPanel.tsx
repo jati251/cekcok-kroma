@@ -12,13 +12,12 @@ const CATEGORIES: Array<{ id: TemplateCategory; label: string }> = [
 ];
 
 export function TemplatesPanel() {
-  const tracks = useEditorStore((s) => s.tracks);
+  const hasExistingClips = useEditorStore((s) => s.sequenceDuration > 0);
   const applyTemplate = useEditorStore((s) => s.applyTemplate);
   const showToast = useEditorStore((s) => s.showToast);
 
   const [category, setCategory] = useState<TemplateCategory>("all");
 
-  const hasExistingClips = tracks.some((t) => t.items.length > 0);
   const filtered =
     category === "all"
       ? VIDEO_TEMPLATES

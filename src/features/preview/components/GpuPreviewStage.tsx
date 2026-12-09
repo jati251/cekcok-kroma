@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from "react";
-import { getSequenceDuration, useEditorStore } from "../../../stores/useEditorStore";
+import { useEditorStore } from "../../../stores/useEditorStore";
 import { sharedStageEngine } from "../../../engine/stageEngine";
 import { sharedAudioEngine } from "../../../engine/audioEngine";
 import {
@@ -369,7 +369,7 @@ export function GpuPreviewStage({
 
       const st = useEditorStore.getState();
       const rate = st.playbackRate || 1;
-      const seqEnd = Math.max(0.1, getSequenceDuration(st.tracks));
+      const seqEnd = Math.max(0.1, st.sequenceDuration);
       const loopStart = respectLoopRef.current ? (st.inPoint ?? 0) : 0;
       const loopEnd =
         respectLoopRef.current && st.outPoint !== null && st.outPoint > loopStart

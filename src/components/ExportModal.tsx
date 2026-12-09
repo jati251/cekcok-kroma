@@ -8,7 +8,7 @@ import {
   RotateCcw,
   X,
 } from "lucide-react";
-import { getSequenceDuration, useEditorStore } from "../stores/useEditorStore";
+import { useEditorStore } from "../stores/useEditorStore";
 import {
   computeResolutionDimensions,
   estimateExportSizeBytes,
@@ -21,8 +21,6 @@ import {
   revealExportedFile,
 } from "../engine/exporter";
 import { isTauriEnv } from "../engine/mediaLoader";
-import { sharedCompositor } from "../engine/compositor";
-import { sharedAudioEngine } from "../engine/audioEngine";
 import { formatTimecode } from "../utils/timecode";
 
 type ResolutionPreset = "project" | "2160" | "1080" | "720" | "480";
@@ -65,6 +63,7 @@ function ExportModalDialog() {
   const setOpen = useEditorStore((s) => s.setExportOpen);
   const project = useEditorStore((s) => s.project);
   const tracks = useEditorStore((s) => s.tracks);
+  const seqDuration = useEditorStore((s) => s.sequenceDuration);
   const assets = useEditorStore((s) => s.assets);
   const inPoint = useEditorStore((s) => s.inPoint);
   const outPoint = useEditorStore((s) => s.outPoint);
@@ -115,7 +114,6 @@ function ExportModalDialog() {
   const targetFps = fpsPreset === "project" ? project.fps : Number(fpsPreset);
   const targetBitrateMbps = BITRATE_MBPS[quality];
 
-  const seqDuration = getSequenceDuration(tracks);
   const hasRange = inPoint !== null && outPoint !== null && outPoint > inPoint;
   const startTime = useRange && hasRange ? inPoint : 0;
   const endTime = useRange && hasRange ? outPoint : seqDuration;
@@ -189,8 +187,6 @@ function ExportModalDialog() {
         videoBitrateMbps: targetBitrateMbps,
         format,
         fileName: sanitizedName,
-        compositor: sharedCompositor,
-        audioEngine: sharedAudioEngine,
         onProgress: (pct, nextPhase) => {
           setProgress(pct);
           setPhase(nextPhase);

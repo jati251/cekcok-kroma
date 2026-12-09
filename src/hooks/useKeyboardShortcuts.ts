@@ -1,7 +1,6 @@
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useEditorStore } from "../stores/useEditorStore";
-import { getSequenceDuration } from "../utils/timelineOps";
 import { sharedAudioEngine } from "../engine/audioEngine";
 import { isTauriEnv } from "../engine/mediaLoader";
 import { getLivePlayhead } from "../engine/playbackClock";
@@ -11,7 +10,7 @@ const SHUTTLE_REVERSE = [-1, -2, -4] as const;
 
 function togglePlayPause(): void {
   const st = useEditorStore.getState();
-  const totalDur = getSequenceDuration(st.tracks);
+  const totalDur = st.sequenceDuration;
   if (!st.isPlaying && totalDur <= 0.01) {
     st.showToast("Add media or choose a template first");
     return;
@@ -120,7 +119,7 @@ export function useKeyboardShortcuts() {
       }
       if (!mod && !e.shiftKey && !e.altKey && key === "l") {
         e.preventDefault();
-        const totalDur = getSequenceDuration(st.tracks);
+        const totalDur = st.sequenceDuration;
         if (totalDur <= 0.01) {
           st.showToast("Add media or choose a template first");
           return;
@@ -147,7 +146,7 @@ export function useKeyboardShortcuts() {
       }
       if (!mod && !e.shiftKey && !e.altKey && key === "j") {
         e.preventDefault();
-        const totalDur = getSequenceDuration(st.tracks);
+        const totalDur = st.sequenceDuration;
         if (totalDur <= 0.01) return;
         sharedAudioEngine.resume();
         if (!st.isPlaying || st.playbackRate > 0) {
@@ -262,7 +261,7 @@ export function useKeyboardShortcuts() {
       }
       if (e.key === "End") {
         e.preventDefault();
-        st.setPlayheadPosition(getSequenceDuration(st.tracks));
+        st.setPlayheadPosition(st.sequenceDuration);
         return;
       }
 
@@ -300,6 +299,12 @@ export function useKeyboardShortcuts() {
         case "new_project":
           st.newProject();
           st.showToast("New project created");
+          break;
+        case "open_project":
+        case "save_project":
+        case "save_project_as":
+        case "import_media":
+          window.dispatchEvent(new CustomEvent("kroma:menu-action", { detail: event.payload }));
           break;
         case "undo_action":
           st.undo();

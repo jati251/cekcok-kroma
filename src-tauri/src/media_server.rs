@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 struct MediaServerState {
     port: u16,
     token: String,
+    path_prefix: String,
     files: RwLock<HashMap<String, PathBuf>>,
     reverse: RwLock<HashMap<PathBuf, String>>,
 }
@@ -123,9 +124,13 @@ fn handle_connection(mut stream: TcpStream, state: &'static MediaServerState) {
         return;
     };
     let mut reader = BufReader::new(read_clone);
+    // Reuse a single streaming buffer per keep-alive connection (avoids 256 KB heap alloc per Range request)
+    let mut stream_buf: Option<Vec<u8>> = None;
+    let mut request_line = String::with_capacity(128);
+    let mut header_line = String::with_capacity(128);
 
     loop {
-        let mut request_line = String::new();
+        request_line.clear();
         match reader.read_line(&mut request_line) {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
@@ -145,12 +150,12 @@ fn handle_connection(mut stream: TcpStream, state: &'static MediaServerState) {
         let mut connection_close = version.eq_ignore_ascii_case("HTTP/1.0");
 
         loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
+            header_line.clear();
+            match reader.read_line(&mut header_line) {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
             }
-            let h = line.trim();
+            let h = header_line.trim();
             if h.is_empty() {
                 break;
             }
@@ -158,9 +163,13 @@ fn handle_connection(mut stream: TcpStream, state: &'static MediaServerState) {
                 if k.eq_ignore_ascii_case("range") {
                     range_header = Some(v.trim().to_string());
                 } else if k.eq_ignore_ascii_case("connection") {
-                    if v.to_ascii_lowercase().contains("close") {
+                    if v.eq_ignore_ascii_case("close")
+                        || v.to_ascii_lowercase().contains("close")
+                    {
                         connection_close = true;
-                    } else if v.to_ascii_lowercase().contains("keep-alive") {
+                    } else if v.eq_ignore_ascii_case("keep-alive")
+                        || v.to_ascii_lowercase().contains("keep-alive")
+                    {
                         connection_close = false;
                     }
                 }
@@ -199,8 +208,7 @@ fn handle_connection(mut stream: TcpStream, state: &'static MediaServerState) {
 
         // Route format: /m/<token>/<id>
         let path_part = target.split('?').next().unwrap_or("");
-        let expected_prefix = format!("/m/{}/", state.token);
-        let file_path = path_part.strip_prefix(&expected_prefix).and_then(|id| {
+        let file_path = path_part.strip_prefix(&state.path_prefix).and_then(|id| {
             state
                 .files
                 .read()
@@ -290,18 +298,22 @@ fn handle_connection(mut stream: TcpStream, state: &'static MediaServerState) {
             if file.seek(SeekFrom::Start(start)).is_err() {
                 return;
             }
+            let buf = stream_buf.get_or_insert_with(|| vec![0u8; 64 * 1024]);
             let mut remaining = content_len;
-            let mut buf = vec![0u8; 256 * 1024];
             while remaining > 0 {
                 let to_read = (remaining as usize).min(buf.len());
                 match file.read(&mut buf[..to_read]) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        // Early EOF (e.g. file truncated): close keep-alive socket to avoid HTTP desync
+                        return;
+                    }
                     Ok(n) => {
                         if stream.write_all(&buf[..n]).is_err() {
                             return;
                         }
                         remaining -= n as u64;
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => return,
                 }
             }
@@ -322,10 +334,12 @@ fn ensure_server() -> &'static MediaServerState {
             .expect("failed to read media server addr")
             .port();
         let token = generate_token();
+        let path_prefix = format!("/m/{}/", token);
 
         let state_ref: &'static MediaServerState = Box::leak(Box::new(MediaServerState {
             port,
             token,
+            path_prefix,
             files: RwLock::new(HashMap::new()),
             reverse: RwLock::new(HashMap::new()),
         }));

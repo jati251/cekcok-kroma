@@ -66,7 +66,7 @@ interface GlUniforms {
   u_brightness: WebGLUniformLocation | null;
   u_contrast: WebGLUniformLocation | null;
   u_saturate: WebGLUniformLocation | null;
-  u_hue: WebGLUniformLocation | null;
+  u_hueCosSin: WebGLUniformLocation | null;
   u_blur: WebGLUniformLocation | null;
 }
 
@@ -125,14 +125,12 @@ uniform float u_opacity;
 uniform float u_brightness;
 uniform float u_contrast;
 uniform float u_saturate;
-uniform float u_hue;
+uniform vec2 u_hueCosSin;
 uniform float u_blur;
 
 out vec4 outColor;
 
-vec3 applyHueRotate(vec3 color, float angleRad) {
-  float c = cos(angleRad);
-  float s = sin(angleRad);
+vec3 applyHueRotate(vec3 color, float c, float s) {
   mat3 m = mat3(
     0.213 + c * 0.787 - s * 0.213, 0.213 - c * 0.213 + s * 0.143, 0.213 - c * 0.213 - s * 0.787,
     0.715 - c * 0.715 - s * 0.715, 0.715 + c * 0.285 + s * 0.140, 0.715 - c * 0.715 + s * 0.715,
@@ -183,9 +181,9 @@ void main() {
     rgb = mix(vec3(luma), rgb, u_saturate);
   }
 
-  // Hue rotation
-  if (abs(u_hue) > 0.0005) {
-    rgb = applyHueRotate(rgb, u_hue);
+  // Hue rotation (cos/sin precomputed on CPU)
+  if (abs(u_hueCosSin.y) > 0.0005 || u_hueCosSin.x < 0.9999) {
+    rgb = applyHueRotate(rgb, u_hueCosSin.x, u_hueCosSin.y);
   }
 
   rgb = clamp(rgb, 0.0, 1.0);
@@ -222,6 +220,8 @@ export class KromaWebGLCompositor {
   private maxTextureSize = 4096;
   private contextLost = false;
   private onContextRestoredCb: (() => void) | null = null;
+  private lastBgHex = "";
+  private lastBgRgb: [number, number, number] = [0, 0, 0];
 
   private readonly handleContextLost = (e: Event): void => {
     e.preventDefault();
@@ -269,7 +269,7 @@ export class KromaWebGLCompositor {
         depth: false,
         stencil: false,
         premultipliedAlpha: true,
-        preserveDrawingBuffer: true,
+        preserveDrawingBuffer: false,
         powerPreference: "high-performance",
       });
       if (gl) {
@@ -387,7 +387,7 @@ export class KromaWebGLCompositor {
       u_brightness: gl.getUniformLocation(program, "u_brightness"),
       u_contrast: gl.getUniformLocation(program, "u_contrast"),
       u_saturate: gl.getUniformLocation(program, "u_saturate"),
-      u_hue: gl.getUniformLocation(program, "u_hue"),
+      u_hueCosSin: gl.getUniformLocation(program, "u_hueCosSin"),
       u_blur: gl.getUniformLocation(program, "u_blur"),
     };
 
@@ -587,8 +587,11 @@ export class KromaWebGLCompositor {
     backgroundColor: string,
     layers: readonly CompositorLayer[]
   ): void {
-    const [bgR, bgG, bgB] = parseHexColorRgb(backgroundColor);
-    gl.clearColor(bgR, bgG, bgB, 1.0);
+    if (backgroundColor !== this.lastBgHex) {
+      this.lastBgHex = backgroundColor;
+      this.lastBgRgb = parseHexColorRgb(backgroundColor);
+    }
+    gl.clearColor(this.lastBgRgb[0], this.lastBgRgb[1], this.lastBgRgb[2], 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     if (layers.length === 0) return;
@@ -623,16 +626,33 @@ export class KromaWebGLCompositor {
 
         if (shouldUpload) {
           try {
-            gl.texImage2D(
-              gl.TEXTURE_2D,
-              0,
-              gl.RGBA,
-              gl.RGBA,
-              gl.UNSIGNED_BYTE,
-              layer.source
-            );
-            texRec.width = layer.srcWidth;
-            texRec.height = layer.srcHeight;
+            if (
+              texRec.hasUploaded &&
+              texRec.width === layer.srcWidth &&
+              texRec.height === layer.srcHeight
+            ) {
+              // In-place GPU texture update avoids reallocating VRAM storage every video frame
+              gl.texSubImage2D(
+                gl.TEXTURE_2D,
+                0,
+                0,
+                0,
+                gl.RGBA,
+                gl.UNSIGNED_BYTE,
+                layer.source
+              );
+            } else {
+              gl.texImage2D(
+                gl.TEXTURE_2D,
+                0,
+                gl.RGBA,
+                gl.RGBA,
+                gl.UNSIGNED_BYTE,
+                layer.source
+              );
+              texRec.width = layer.srcWidth;
+              texRec.height = layer.srcHeight;
+            }
             texRec.hasUploaded = true;
             texRec.lastSrcSig = srcSig;
           } catch {
@@ -661,7 +681,7 @@ export class KromaWebGLCompositor {
           gl.uniform1f(u.u_brightness, 1.0);
           gl.uniform1f(u.u_contrast, 1.0);
           gl.uniform1f(u.u_saturate, 1.0);
-          gl.uniform1f(u.u_hue, 0.0);
+          gl.uniform2f(u.u_hueCosSin, 1.0, 0.0);
           gl.uniform1f(u.u_blur, 0.0);
         } else {
           const g = layer.colorGrade;
@@ -669,10 +689,11 @@ export class KromaWebGLCompositor {
             g.blur > 0 && layer.quality > 0.25
               ? Math.max(0.5, g.blur * (texRec.width / Math.max(1, drawW)))
               : 0.0;
+          const hueRad = (g.hue * Math.PI) / 180;
           gl.uniform1f(u.u_brightness, g.brightness / 100);
           gl.uniform1f(u.u_contrast, g.contrast / 100);
           gl.uniform1f(u.u_saturate, g.saturate / 100);
-          gl.uniform1f(u.u_hue, (g.hue * Math.PI) / 180);
+          gl.uniform2f(u.u_hueCosSin, Math.cos(hueRad), Math.sin(hueRad));
           gl.uniform1f(u.u_blur, blurRadius);
         }
 
@@ -728,7 +749,7 @@ export class KromaWebGLCompositor {
         gl.uniform1f(u.u_brightness, 1.0);
         gl.uniform1f(u.u_contrast, 1.0);
         gl.uniform1f(u.u_saturate, 1.0);
-        gl.uniform1f(u.u_hue, 0.0);
+        gl.uniform2f(u.u_hueCosSin, 1.0, 0.0);
         gl.uniform1f(u.u_blur, 0.0);
 
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);

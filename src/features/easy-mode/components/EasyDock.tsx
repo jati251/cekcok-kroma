@@ -57,10 +57,16 @@ interface EasyDockProps {
 }
 
 export function EasyDock({ activeDrawer, onOpenDrawer }: EasyDockProps) {
-  const tracks = useEditorStore((s) => s.tracks);
+  const selectedClip = useEditorStore<TimelineClip | null>((s) => {
+    if (!s.selectedClipId) return null;
+    for (const t of s.tracks) {
+      const found = t.items.find((c) => c.id === s.selectedClipId);
+      if (found) return found;
+    }
+    return null;
+  });
   const project = useEditorStore((s) => s.project);
   const setProject = useEditorStore((s) => s.setProject);
-  const selectedClipId = useEditorStore((s) => s.selectedClipId);
   const setSelectedClipId = useEditorStore((s) => s.setSelectedClipId);
   const lowResProxyMode = useEditorStore((s) => s.lowResProxyMode);
   const pushHistory = useEditorStore((s) => s.pushHistory);
@@ -85,15 +91,6 @@ export function EasyDock({ activeDrawer, onOpenDrawer }: EasyDockProps) {
     clipId: null,
     tray: null,
   });
-
-  const selectedClip = useMemo<TimelineClip | null>(() => {
-    if (!selectedClipId) return null;
-    for (const t of tracks) {
-      const found = t.items.find((c) => c.id === selectedClipId);
-      if (found) return found;
-    }
-    return null;
-  }, [tracks, selectedClipId]);
 
   // Automatically closes stale clip trays when selection changes without useEffect
   const activeTray: InlineTray = useMemo(() => {

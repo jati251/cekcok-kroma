@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -609,14 +609,14 @@ where
         let stderr_handle = child.stderr.take().map(|stderr| {
             thread::spawn(move || {
                 let reader = BufReader::new(stderr);
-                let mut tail: Vec<String> = Vec::with_capacity(40);
+                let mut tail: VecDeque<String> = VecDeque::with_capacity(40);
                 for line in reader.lines().map_while(Result::ok) {
                     if tail.len() >= 40 {
-                        tail.remove(0);
+                        tail.pop_front();
                     }
-                    tail.push(line);
+                    tail.push_back(line);
                 }
-                tail.join("\n")
+                tail.into_iter().collect::<Vec<_>>().join("\n")
             })
         });
 

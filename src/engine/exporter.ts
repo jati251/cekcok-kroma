@@ -4,7 +4,6 @@ import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { MediaAsset, ProjectSettings, Track } from "../types/editor";
 import { rasterizeTextClipToPng } from "../utils/textRasterizer";
 import { KromaAudioEngine } from "./audioEngine";
-import { KromaCompositor } from "./compositor";
 import { checkFfmpegAvailable, isTauriEnv } from "./mediaLoader";
 
 export type ExportFormatId =
@@ -236,8 +235,6 @@ export interface ExportOptions {
   videoBitrateMbps: number;
   format: ExportFormatId;
   fileName: string;
-  compositor: KromaCompositor;
-  audioEngine: KromaAudioEngine;
   onProgress: (percent: number, phase: string) => void;
   signal: AbortSignal;
 }
@@ -286,8 +283,6 @@ async function renderSequenceToBlob(opts: {
   fps: number;
   videoBitrateMbps: number;
   preferredMimes: string[];
-  compositor: KromaCompositor;
-  audioEngine: KromaAudioEngine;
   onProgress: (percent: number) => void;
   signal: AbortSignal;
 }): Promise<{ blob: Blob; mimeType: string }> {
@@ -301,11 +296,15 @@ async function renderSequenceToBlob(opts: {
     fps,
     videoBitrateMbps,
     preferredMimes,
-    compositor,
-    audioEngine,
     onProgress,
     signal,
   } = opts;
+
+  // Lazy-load Canvas2D compositor & use isolated disposable instances so live
+  // sharedAudioEngine never enters WebAudio software mode and zero decoders leak.
+  const { KromaCompositor } = await import("./compositor");
+  const compositor = new KromaCompositor();
+  const audioEngine = new KromaAudioEngine();
 
   const duration = Math.max(0.2, endTime - startTime);
   const exportCanvas = document.createElement("canvas");
@@ -354,8 +353,8 @@ async function renderSequenceToBlob(opts: {
 
     const cleanup = () => {
       cancelAnimationFrame(rafId);
-      compositor.pauseAll();
-      audioEngine.pauseAll();
+      compositor.dispose();
+      audioEngine.dispose();
       videoStream.getTracks().forEach((t) => t.stop());
     };
 
@@ -762,8 +761,6 @@ export async function exportSequenceToVideo(opts: ExportOptions): Promise<Export
     fps: opts.fps,
     videoBitrateMbps: intermediateBitrate,
     preferredMimes,
-    compositor: opts.compositor,
-    audioEngine: opts.audioEngine,
     onProgress: (pct) => {
       opts.onProgress(pct * renderWeight, "Rendering sequence...");
     },
@@ -784,34 +781,38 @@ export async function exportSequenceToVideo(opts: ExportOptions): Promise<Export
       },
     });
 
-    if (opts.signal.aborted) {
-      throw new Error("Export cancelled");
-    }
-
-    opts.onProgress(88, `Transcoding to .${spec.extension}...`);
-    const result = await invoke<{ output_path: string; file_size: number }>(
-      "transcode_exported_video",
-      {
-        req: {
-          input_path: tempInputPath,
-          output_path: targetSavePath,
-          format: opts.format,
-          width: opts.width,
-          height: opts.height,
-          fps: opts.fps,
-          bitrate_mbps: opts.videoBitrateMbps,
-        },
+    try {
+      if (opts.signal.aborted) {
+        throw new Error("Export cancelled");
       }
-    );
 
-    opts.onProgress(100, "Export complete!");
-    return {
-      savedPath: result.output_path,
-      fileName: fullFileName,
-      fileSize: result.file_size,
-      engine: "native-ffmpeg",
-      elapsedMs: Math.round(performance.now() - startWallMs),
-    };
+      opts.onProgress(88, `Transcoding to .${spec.extension}...`);
+      const result = await invoke<{ output_path: string; file_size: number }>(
+        "transcode_exported_video",
+        {
+          req: {
+            input_path: tempInputPath,
+            output_path: targetSavePath,
+            format: opts.format,
+            width: opts.width,
+            height: opts.height,
+            fps: opts.fps,
+            bitrate_mbps: opts.videoBitrateMbps,
+          },
+        }
+      );
+
+      opts.onProgress(100, "Export complete!");
+      return {
+        savedPath: result.output_path,
+        fileName: fullFileName,
+        fileSize: result.file_size,
+        engine: "native-ffmpeg",
+        elapsedMs: Math.round(performance.now() - startWallMs),
+      };
+    } finally {
+      void invoke("cleanup_temp_files", { paths: [tempInputPath] }).catch(() => {});
+    }
   }
 
   // Browser download

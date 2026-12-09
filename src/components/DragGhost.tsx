@@ -1,11 +1,25 @@
+import { useEffect, useRef } from "react";
 import { Film, Image, Music } from "lucide-react";
 import { useEditorStore } from "../stores/useEditorStore";
 
 export function DragGhost() {
   const dragPayload = useEditorStore((s) => s.dragPayload);
-  const dragCursor = useEditorStore((s) => s.dragCursor);
+  const initialCursor = useEditorStore((s) => s.dragCursor);
+  const ghostRef = useRef<HTMLDivElement>(null);
 
-  if (!dragPayload || !dragCursor) return null;
+  // Track pointer directly on the DOM transform (zero Zustand writes / React re-renders at 120Hz)
+  useEffect(() => {
+    if (!dragPayload) return;
+    const onMove = (e: PointerEvent) => {
+      if (ghostRef.current) {
+        ghostRef.current.style.transform = `translate3d(${Math.round(e.clientX + 12)}px, ${Math.round(e.clientY + 12)}px, 0)`;
+      }
+    };
+    window.addEventListener("pointermove", onMove, { passive: true });
+    return () => window.removeEventListener("pointermove", onMove);
+  }, [dragPayload]);
+
+  if (!dragPayload || !initialCursor) return null;
 
   const { asset } = dragPayload;
   const Icon =
@@ -19,9 +33,10 @@ export function DragGhost() {
 
   return (
     <div
-      className="fixed pointer-events-none z-50 flex items-center gap-2 pr-2.5 pl-1.5 py-1 rounded-md bg-[var(--panel-elevated)]/95 border border-[var(--accent)] text-zinc-100 shadow-xl text-[10.5px] font-medium backdrop-blur-sm"
+      ref={ghostRef}
+      className="fixed pointer-events-none z-50 flex items-center gap-2 pr-2.5 pl-1.5 py-1 rounded-md bg-[var(--panel-elevated)]/95 border border-[var(--accent)] text-zinc-100 shadow-xl text-[10.5px] font-medium backdrop-blur-sm will-change-transform"
       style={{
-        transform: `translate3d(${Math.round(dragCursor.x + 12)}px, ${Math.round(dragCursor.y + 12)}px, 0)`,
+        transform: `translate3d(${Math.round(initialCursor.x + 12)}px, ${Math.round(initialCursor.y + 12)}px, 0)`,
         left: 0,
         top: 0,
       }}

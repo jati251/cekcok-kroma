@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   ArrowUpCircle,
@@ -182,6 +182,30 @@ export function TopBar({
     }
     e.target.value = "";
   };
+
+  // Wire native OS menu bar File actions (Open, Save, Save As, Import Media)
+  const menuHandlersRef = useRef({
+    openProject: () => projectFileRef.current?.click(),
+    saveProject: handleSaveProject,
+    importMedia: () => void handleTriggerImport(),
+  });
+  menuHandlersRef.current = {
+    openProject: () => projectFileRef.current?.click(),
+    saveProject: handleSaveProject,
+    importMedia: () => void handleTriggerImport(),
+  };
+
+  useEffect(() => {
+    const onMenuAction = (e: Event) => {
+      const action = (e as CustomEvent<string>).detail;
+      if (action === "open_project") menuHandlersRef.current.openProject();
+      else if (action === "save_project" || action === "save_project_as")
+        menuHandlersRef.current.saveProject();
+      else if (action === "import_media") menuHandlersRef.current.importMedia();
+    };
+    window.addEventListener("kroma:menu-action", onMenuAction);
+    return () => window.removeEventListener("kroma:menu-action", onMenuAction);
+  }, []);
 
   return (
     <header className="h-[38px] px-2.5 flex items-center justify-between gap-2 bg-[var(--panel-header)] border-b border-[var(--panel-border)] shrink-0">

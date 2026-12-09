@@ -2004,7 +2004,8 @@ export const useEditorStore = create<EditorStore>((rawSet, get) => {
       {
         version: 2,
         project: s.project,
-        tracks: s.tracks,
+        // Strip redundant clip-level thumbnail/waveform caches (rehydrated from assets on import)
+        tracks: cloneTracks(s.tracks),
         assets: s.assets,
       },
       null,
@@ -2107,7 +2108,7 @@ export const useEditorStore = create<EditorStore>((rawSet, get) => {
       seekLivePlayhead(0, false);
       set({
         project: safeProject,
-        tracks: safeTracks,
+        tracks: hydrateTrackMedia(safeTracks, rawAssets),
         assets: rawAssets,
         selectedClipId: null,
         selectedClipIds: [],
