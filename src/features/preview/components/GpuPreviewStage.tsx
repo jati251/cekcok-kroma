@@ -510,7 +510,11 @@ export function GpuPreviewStage({
     };
 
     rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(rafId);
+      sharedStageEngine.pauseAll();
+      sharedAudioEngine.pauseAll();
+    };
   }, [isPlaying]);
 
   return (

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef } from "react";
 import { computeRulerStep } from "../utils/snapHelper";
 import { formatRulerLabel } from "../../../utils/timecode";
+import { useEditorStore } from "../../../stores/useEditorStore";
 
 interface TimelineRulerCanvasProps {
   scrollRef: React.RefObject<HTMLDivElement | null>;
@@ -34,6 +35,11 @@ export const TimelineRulerCanvas = React.memo(function TimelineRulerCanvas({
 }: TimelineRulerCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const cachedSizeRef = useRef({ width: 0, dpr: 0 });
+  const studioTheme = useEditorStore((s) => s.studioTheme);
+  const themeColorsRef = useRef({
+    accent: "#6366f1",
+    accentSoft: "rgba(99, 102, 241, 0.18)",
+  });
 
   const propsRef = useRef({
     zoomLevel,
@@ -87,11 +93,8 @@ export const TimelineRulerCanvas = React.memo(function TimelineRulerCanvas({
 
     const scrollLeft = scroller.scrollLeft;
 
-    // Resolve theme accent colors for In/Out markers
-    const computed = getComputedStyle(canvas);
-    const accentColor = computed.getPropertyValue("--accent").trim() || "#6366f1";
-    const accentSoftColor =
-      computed.getPropertyValue("--accent-soft").trim() || "rgba(99, 102, 241, 0.18)";
+    // Use cached theme accent colors (avoids synchronous getComputedStyle on every scroll frame)
+    const { accent: accentColor, accentSoft: accentSoftColor } = themeColorsRef.current;
 
     // 1. In/Out Range Highlight
     if (inPt !== null && outPt !== null && outPt > inPt) {
@@ -187,6 +190,19 @@ export const TimelineRulerCanvas = React.memo(function TimelineRulerCanvas({
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
   }, [scrollRef, paint]);
+
+  // Refresh cached CSS theme variables only when studioTheme changes
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const computed = getComputedStyle(canvas);
+    themeColorsRef.current = {
+      accent: computed.getPropertyValue("--accent").trim() || "#6366f1",
+      accentSoft:
+        computed.getPropertyValue("--accent-soft").trim() || "rgba(99, 102, 241, 0.18)",
+    };
+    paint();
+  }, [studioTheme, paint]);
 
   // Repaint immediately when zoom, duration, or In/Out points change
   useEffect(() => {

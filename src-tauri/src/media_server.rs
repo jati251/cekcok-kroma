@@ -18,12 +18,26 @@ struct MediaServerState {
 static MEDIA_SERVER: OnceLock<&'static MediaServerState> = OnceLock::new();
 
 fn generate_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let s1 = RandomState::new();
+    let s2 = RandomState::new();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let pid = std::process::id() as u128;
-    format!("{:x}{:x}", nanos ^ (pid << 32), pid.wrapping_mul(0x9e3779b9))
+    let pid = std::process::id() as u64;
+
+    let mut h1 = s1.build_hasher();
+    h1.write_u128(nanos);
+    h1.write_u64(pid);
+
+    let mut h2 = s2.build_hasher();
+    h2.write_u64(h1.finish());
+    h2.write_u128(nanos.wrapping_add(0x9e3779b97f4a7c15));
+
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
 }
 
 fn path_id(path: &Path) -> String {
@@ -148,6 +162,8 @@ fn handle_connection(mut stream: TcpStream, state: &'static MediaServerState) {
 
         let mut range_header: Option<String> = None;
         let mut connection_close = version.eq_ignore_ascii_case("HTTP/1.0");
+        let mut header_count: usize = 0;
+        const MAX_HTTP_HEADERS: usize = 64;
 
         loop {
             header_line.clear();
@@ -158,6 +174,10 @@ fn handle_connection(mut stream: TcpStream, state: &'static MediaServerState) {
             let h = header_line.trim();
             if h.is_empty() {
                 break;
+            }
+            header_count += 1;
+            if header_count > MAX_HTTP_HEADERS {
+                return;
             }
             if let Some((k, v)) = h.split_once(':') {
                 if k.eq_ignore_ascii_case("range") {

@@ -14,6 +14,27 @@ static FFPROBE_BIN: OnceLock<String> = OnceLock::new();
 static HW_H264_ENCODER: OnceLock<Option<&'static str>> = OnceLock::new();
 static HW_HEVC_ENCODER: OnceLock<Option<&'static str>> = OnceLock::new();
 static LAST_PRUNE_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_path(out_path: &Path, ext: &str) -> PathBuf {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    out_path.with_extension(format!("tmp.{}.{}.{}", pid, seq, ext))
+}
+
+fn remove_if_in_cache_dir(path: &Path) {
+    let Ok(base) = cache_dir() else {
+        return;
+    };
+    let Ok(canon_base) = fs::canonicalize(&base) else {
+        return;
+    };
+    if let Ok(canon_p) = fs::canonicalize(path) {
+        if canon_p.starts_with(&canon_base) && canon_p.is_file() {
+            let _ = fs::remove_file(&canon_p);
+        }
+    }
+}
 
 /// Creates a `std::process::Command` that never flashes a black console window on Windows.
 pub fn silent_command(program: &str) -> Command {
@@ -100,6 +121,40 @@ pub fn detect_hw_hevc_encoder(ffmpeg: &str) -> Option<&'static str> {
     })
 }
 
+fn append_codec_encoder_args(
+    args: &mut Vec<String>,
+    hw: Option<&'static str>,
+    sw_codec: &str,
+    bitrate_k: &str,
+    extra_sw_or_hw_tags: &[&str],
+) -> bool {
+    let (codec, preset_pair, is_hw) = match hw {
+        Some(enc) if enc.ends_with("_videotoolbox") => (enc, None, true),
+        Some(enc) if enc.ends_with("_nvenc") => (enc, Some(("-preset", "p4")), true),
+        Some(enc) if enc.ends_with("_qsv") => (enc, Some(("-preset", "veryfast")), true),
+        Some(enc) if enc.ends_with("_amf") => (enc, Some(("-quality", "speed")), true),
+        _ => (sw_codec, Some(("-preset", "veryfast")), false),
+    };
+
+    args.extend(["-c:v".into(), codec.into()]);
+    if let Some((flag, val)) = preset_pair {
+        args.extend([flag.into(), val.into()]);
+    }
+    args.extend([
+        "-b:v".into(),
+        bitrate_k.into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+    ]);
+    if codec == "h264_videotoolbox" {
+        args.extend(["-allow_sw".into(), "1".into()]);
+    }
+    for &extra in extra_sw_or_hw_tags {
+        args.push(extra.into());
+    }
+    is_hw
+}
+
 /// Appends optimal H.264 video encoder flags, preferring verified GPU hardware encoders
 /// when `allow_hw` is true and falling back to fast software `libx264`.
 /// Returns `true` if a hardware encoder was selected.
@@ -114,74 +169,7 @@ pub fn append_h264_encoder_args_opts(
     } else {
         None
     };
-
-    match hw {
-        Some("h264_videotoolbox") => {
-            args.extend([
-                "-c:v".into(),
-                "h264_videotoolbox".into(),
-                "-b:v".into(),
-                bitrate_k.into(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-                "-allow_sw".into(),
-                "1".into(),
-            ]);
-            true
-        }
-        Some("h264_nvenc") => {
-            args.extend([
-                "-c:v".into(),
-                "h264_nvenc".into(),
-                "-preset".into(),
-                "p4".into(),
-                "-b:v".into(),
-                bitrate_k.into(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-            ]);
-            true
-        }
-        Some("h264_qsv") => {
-            args.extend([
-                "-c:v".into(),
-                "h264_qsv".into(),
-                "-preset".into(),
-                "veryfast".into(),
-                "-b:v".into(),
-                bitrate_k.into(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-            ]);
-            true
-        }
-        Some("h264_amf") => {
-            args.extend([
-                "-c:v".into(),
-                "h264_amf".into(),
-                "-quality".into(),
-                "speed".into(),
-                "-b:v".into(),
-                bitrate_k.into(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-            ]);
-            true
-        }
-        _ => {
-            args.extend([
-                "-c:v".into(),
-                "libx264".into(),
-                "-preset".into(),
-                "veryfast".into(),
-                "-b:v".into(),
-                bitrate_k.into(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-            ]);
-            false
-        }
-    }
+    append_codec_encoder_args(args, hw, "libx264", bitrate_k, &[])
 }
 
 /// Appends optimal HEVC (H.265) video encoder flags, preferring verified GPU hardware encoders
@@ -198,82 +186,7 @@ pub fn append_hevc_encoder_args_opts(
     } else {
         None
     };
-
-    match hw {
-        Some("hevc_videotoolbox") => {
-            args.extend([
-                "-c:v".into(),
-                "hevc_videotoolbox".into(),
-                "-b:v".into(),
-                bitrate_k.into(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-                "-tag:v".into(),
-                "hvc1".into(),
-            ]);
-            true
-        }
-        Some("hevc_nvenc") => {
-            args.extend([
-                "-c:v".into(),
-                "hevc_nvenc".into(),
-                "-preset".into(),
-                "p4".into(),
-                "-b:v".into(),
-                bitrate_k.into(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-                "-tag:v".into(),
-                "hvc1".into(),
-            ]);
-            true
-        }
-        Some("hevc_qsv") => {
-            args.extend([
-                "-c:v".into(),
-                "hevc_qsv".into(),
-                "-preset".into(),
-                "veryfast".into(),
-                "-b:v".into(),
-                bitrate_k.into(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-                "-tag:v".into(),
-                "hvc1".into(),
-            ]);
-            true
-        }
-        Some("hevc_amf") => {
-            args.extend([
-                "-c:v".into(),
-                "hevc_amf".into(),
-                "-quality".into(),
-                "speed".into(),
-                "-b:v".into(),
-                bitrate_k.into(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-                "-tag:v".into(),
-                "hvc1".into(),
-            ]);
-            true
-        }
-        _ => {
-            args.extend([
-                "-c:v".into(),
-                "libx265".into(),
-                "-preset".into(),
-                "veryfast".into(),
-                "-b:v".into(),
-                bitrate_k.into(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-                "-tag:v".into(),
-                "hvc1".into(),
-            ]);
-            false
-        }
-    }
+    append_codec_encoder_args(args, hw, "libx265", bitrate_k, &["-tag:v", "hvc1"])
 }
 
 fn locate_binary_uncached(name: &str) -> String {
@@ -845,12 +758,13 @@ fn probe_media_fast_sync(path_str: String, low_res_proxy: bool) -> Result<Probed
     // Fast path for images: pure-Rust header read (no subprocess spawn)
     if is_image_ext(&ext) {
         let needs_convert = matches!(ext.as_str(), "tiff" | "tif" | "heic" | "heif" | "bmp");
-        let cached = expected_proxy_path(&path, "image", false).ok();
-        let cached_exists = cached.as_ref().map(|p| p.exists()).unwrap_or(false);
+        let cached = expected_proxy_path(&path, "image", false)
+            .ok()
+            .filter(|p| p.exists());
 
         let (playable_path, is_proxy, needs_proxy, is_playable_now) = if needs_convert {
-            if cached_exists {
-                (cached.unwrap().to_string_lossy().to_string(), true, false, true)
+            if let Some(cp) = cached {
+                (cp.to_string_lossy().to_string(), true, false, true)
             } else {
                 (path_str.clone(), false, true, false)
             }
@@ -891,13 +805,14 @@ fn probe_media_fast_sync(path_str: String, low_res_proxy: bool) -> Result<Probed
     // Audio-only handling
     if is_audio_ext(&ext) || (video_codec.is_empty() && has_audio) {
         let native_ok = is_webview_native_audio(&ext);
-        let cached = expected_proxy_path(&path, "audio", false).ok();
-        let cached_exists = cached.as_ref().map(|p| p.exists()).unwrap_or(false);
+        let cached = expected_proxy_path(&path, "audio", false)
+            .ok()
+            .filter(|p| p.exists());
 
         let (playable_path, is_proxy, needs_proxy, is_playable_now) = if native_ok {
             (path_str.clone(), false, false, true)
-        } else if cached_exists {
-            (cached.unwrap().to_string_lossy().to_string(), true, false, true)
+        } else if let Some(cp) = cached {
+            (cp.to_string_lossy().to_string(), true, false, true)
         } else {
             (path_str.clone(), false, true, false)
         };
@@ -1030,7 +945,7 @@ fn prepare_media_sync(path_str: String, low_res_proxy: bool) -> Result<PreparedM
         if needs_convert {
             let out_path = expected_proxy_path(&path, "image", false)?;
             if !out_path.exists() {
-                let tmp_path = out_path.with_extension("tmp.png");
+                let tmp_path = unique_temp_path(&out_path, "png");
                 let status = silent_command(&ffmpeg)
                     .args(["-y", "-i", &path_str, "-frames:v", "1"])
                     .arg(&tmp_path)
@@ -1083,7 +998,7 @@ fn prepare_media_sync(path_str: String, low_res_proxy: bool) -> Result<PreparedM
         if !is_webview_native_audio(&ext) {
             let out_path = expected_proxy_path(&path, "audio", false)?;
             if !out_path.exists() {
-                let tmp_path = out_path.with_extension("tmp.m4a");
+                let tmp_path = unique_temp_path(&out_path, "m4a");
                 let output = silent_command(&ffmpeg)
                     .args([
                         "-y",
@@ -1155,7 +1070,7 @@ fn prepare_media_sync(path_str: String, low_res_proxy: bool) -> Result<PreparedM
 
     let out_path = expected_proxy_path(&path, "video", low_res_proxy)?;
     if !out_path.exists() {
-        let tmp_path = out_path.with_extension("tmp.mp4");
+        let tmp_path = unique_temp_path(&out_path, "mp4");
         // Direct-remux non-native H.264 containers (e.g. MKV -> MP4) when low-res proxy is not requested
         let can_remux_video = !low_res_proxy && matches!(video_codec.as_str(), "h264" | "avc1");
         let mut remux_ok = false;
@@ -1406,15 +1321,14 @@ pub async fn extract_video_thumbnails(
                         let path_ref = &path;
                         s.spawn(move || {
                             let ts_str = format!("{:.3}", ts);
-                            let tmp_path = out_path.with_extension("tmp.jpg");
-                            // Fast keyframe-only seek first to minimize CPU decode work
-                            let fast_ok = silent_command(ffmpeg_ref)
-                                .args([
-                                    "-y",
-                                    "-v",
-                                    "error",
-                                    "-skip_frame",
-                                    "nokey",
+                            let tmp_path = unique_temp_path(out_path, "jpg");
+                            let run_thumb = |skip_nokey: bool| -> bool {
+                                let mut cmd = silent_command(ffmpeg_ref);
+                                cmd.args(["-y", "-v", "error"]);
+                                if skip_nokey {
+                                    cmd.args(["-skip_frame", "nokey"]);
+                                }
+                                cmd.args([
                                     "-ss",
                                     &ts_str,
                                     "-noaccurate_seek",
@@ -1435,43 +1349,11 @@ pub async fn extract_video_thumbnails(
                                 .arg(&tmp_path)
                                 .output()
                                 .map(|o| o.status.success() && tmp_path.exists())
-                                .unwrap_or(false);
+                                .unwrap_or(false)
+                            };
 
-                            if fast_ok {
-                                let _ = fs::rename(&tmp_path, out_path);
-                                return;
-                            }
-                            let _ = fs::remove_file(&tmp_path);
-
-                            // Fallback without -skip_frame nokey if seek landed past the last keyframe
-                            let fallback_ok = silent_command(ffmpeg_ref)
-                                .args([
-                                    "-y",
-                                    "-v",
-                                    "error",
-                                    "-ss",
-                                    &ts_str,
-                                    "-noaccurate_seek",
-                                    "-i",
-                                    path_ref,
-                                    "-an",
-                                    "-sn",
-                                    "-dn",
-                                    "-frames:v",
-                                    "1",
-                                    "-vf",
-                                    "scale=160:90:force_original_aspect_ratio=increase,crop=160:90",
-                                    "-q:v",
-                                    "6",
-                                    "-threads",
-                                    "1",
-                                ])
-                                .arg(&tmp_path)
-                                .output()
-                                .map(|o| o.status.success() && tmp_path.exists())
-                                .unwrap_or(false);
-
-                            if fallback_ok {
+                            // Fast keyframe-only seek first, falling back if seek landed past the last keyframe
+                            if run_thumb(true) || run_thumb(false) {
                                 let _ = fs::rename(&tmp_path, out_path);
                             } else {
                                 let _ = fs::remove_file(&tmp_path);
@@ -1543,19 +1425,8 @@ pub async fn reveal_in_folder(path: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn cleanup_temp_files(paths: Vec<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let Ok(base) = cache_dir() else {
-            return Ok(());
-        };
-        let Ok(canon_base) = fs::canonicalize(&base) else {
-            return Ok(());
-        };
         for p_str in paths {
-            let p = PathBuf::from(&p_str);
-            if let Ok(canon_p) = fs::canonicalize(&p) {
-                if canon_p.starts_with(&canon_base) && canon_p.is_file() {
-                    let _ = fs::remove_file(&canon_p);
-                }
-            }
+            remove_if_in_cache_dir(Path::new(&p_str));
         }
         Ok(())
     })
@@ -1771,7 +1642,7 @@ pub async fn transcode_exported_video(
                 .map_err(|e| format!("Failed to execute FFmpeg software fallback: {}", e))?;
         }
 
-        let _ = fs::remove_file(&req.input_path);
+        remove_if_in_cache_dir(Path::new(&req.input_path));
 
         if !output.status.success() {
             let err_tail: String = String::from_utf8_lossy(&output.stderr)

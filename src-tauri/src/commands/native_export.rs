@@ -604,6 +604,9 @@ where
 
         let pid = child.id();
         ACTIVE_EXPORT_PID.store(pid, Ordering::SeqCst);
+        if CANCEL_EXPORT.load(Ordering::SeqCst) {
+            let _ = child.kill();
+        }
 
         // Drain stderr concurrently on a background thread so FFmpeg can NEVER deadlock on a full pipe
         let stderr_handle = child.stderr.take().map(|stderr| {

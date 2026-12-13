@@ -347,15 +347,25 @@ async function renderSequenceToBlob(opts: {
   audioEngine.sync(tracks, startTime, false, true);
   await new Promise((r) => setTimeout(r, 180));
 
+  const disposeResources = () => {
+    compositor.dispose();
+    audioEngine.dispose();
+    videoStream.getTracks().forEach((t) => t.stop());
+    audioStream?.getTracks().forEach((t) => t.stop());
+  };
+
+  if (signal.aborted) {
+    disposeResources();
+    throw new Error("Export cancelled");
+  }
+
   return new Promise<{ blob: Blob; mimeType: string }>((resolve, reject) => {
     let rafId = 0;
     let finished = false;
 
     const cleanup = () => {
       cancelAnimationFrame(rafId);
-      compositor.dispose();
-      audioEngine.dispose();
-      videoStream.getTracks().forEach((t) => t.stop());
+      disposeResources();
     };
 
     const onAbort = () => {

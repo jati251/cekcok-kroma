@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowRight,
@@ -54,6 +54,8 @@ export function UpdateModal() {
   );
   const [errorMessage, setErrorMessage] = useState("");
   const [downloadProgress, setDownloadProgress] = useState({ downloaded: 0, total: 0 });
+  const statusRef = useRef<UpdateState>(status);
+  statusRef.current = status;
 
   const runCheck = useCallback((isCancelled?: () => boolean) => {
     setStatus("checking");
@@ -88,7 +90,7 @@ export function UpdateModal() {
     }
 
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape" && statusRef.current !== "downloading") setOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => {
